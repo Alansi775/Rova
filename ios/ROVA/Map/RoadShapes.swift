@@ -25,6 +25,10 @@ final class RoadShapes: ObservableObject {
 
     @Published private(set) var shapes: [String: [CLLocationCoordinate2D]] = [:]
     private var building: Set<String> = []
+    /// A pattern whose geometry came back too broken to keep was rebuilt on
+    /// the very next read. With eight watched lines that is a steady burst
+    /// against an allowance shared with the walking routes.
+    private var failures = DirectionsFailures()
 
     private let dir: URL = {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -42,26 +46,34 @@ final class RoadShapes: ObservableObject {
     }
 
     private func build(_ patternId: String, stops: [CLLocationCoordinate2D]) {
-        guard stops.count >= 2, !building.contains(patternId) else { return }
+        guard stops.count >= 2, !building.contains(patternId),
+              !failures.isCoolingDown(patternId) else { return }
         building.insert(patternId)
         Task { [weak self] in
             let built = await Self.route(through: stops)
             guard let self else { return }
             building.remove(patternId)
-            guard built.path.count >= 2 else { return }
+            guard built.path.count >= 2 else { failures.recordFailure(patternId); return }
             // If a quarter of the route could not be resolved to roads, the
             // result is a mix of real roads and lines through buildings, which
             // reads as a broken map. Keep the honest stop sequence instead and
             // try again next launch, rather than caching something half wrong.
             let segments = max(1, stops.count - 1)
-            guard Double(built.straightSegments) / Double(segments) <= 0.25 else { return }
+            guard Double(built.straightSegments) / Double(segments) <= 0.25 else {
+                failures.recordFailure(patternId)
+                return
+            }
             shapes[patternId] = built.path
             saveToDisk(patternId, built.path)
+            failures.recordSuccess(patternId)
         }
     }
 
-    /// Serial, with a small gap: Apple throttles bursts of directions requests,
-    /// and a pattern only ever has to be resolved once.
+    /// Serial. The pacing used to live here as a fixed 120 ms gap, which paced
+    /// one pattern against itself and nothing against the rest of the app —
+    /// several patterns resolving at once still burst straight through Apple's
+    /// limit. `DirectionsBudget` now spaces every request the app makes.
+    /// A pattern only ever has to be resolved once.
     private nonisolated static func route(
         through stops: [CLLocationCoordinate2D]
     ) async -> (path: [CLLocationCoordinate2D], straightSegments: Int) {
@@ -72,7 +84,6 @@ final class RoadShapes: ObservableObject {
             if seg == nil { straight += 1; seg = [stops[i], stops[i + 1]] }
             if out.isEmpty { out += seg! }
             else { out += seg!.dropFirst() }
-            try? await Task.sleep(nanoseconds: 120_000_000)
         }
         return (out, straight)
     }
@@ -89,9 +100,9 @@ final class RoadShapes: ObservableObject {
         req.requestsAlternateRoutes = false
         // Apple throttles bursts, and a single refusal used to leave a straight
         // line through the buildings for good. One retry, then give up.
+        guard await DirectionsBudget.shared.take() else { return nil }
         var resp = try? await MKDirections(request: req).calculate()
-        if resp == nil {
-            try? await Task.sleep(nanoseconds: 900_000_000)
+        if resp == nil, await DirectionsBudget.shared.take() {
             resp = try? await MKDirections(request: req).calculate()
         }
         guard let route = resp?.routes.first else { return nil }

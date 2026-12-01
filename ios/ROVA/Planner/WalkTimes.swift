@@ -36,6 +36,10 @@ final class WalkTimes: ObservableObject {
 
     @Published private(set) var walks: [String: Walk] = [:]
     private var inFlight: Set<String> = []
+    /// A failure here used to be forgotten instantly, and `walk(from:to:)` is
+    /// read from a computed property that the views re-evaluate on every
+    /// redraw — so one refusal was re-requested within milliseconds, forever.
+    private var failures = DirectionsFailures()
 
     private func key(_ from: CLLocationCoordinate2D, _ stopCode: String) -> String {
         // Round the origin: walking from two points four metres apart is the
@@ -53,16 +57,27 @@ final class WalkTimes: ObservableObject {
     }
 
     private func request(_ k: String, from: CLLocationCoordinate2D, to stop: Stop) {
-        guard !inFlight.contains(k) else { return }
+        guard !inFlight.contains(k), !failures.isCoolingDown(k) else { return }
         // A walk of a few metres is not worth a request, and Apple often
         // refuses to route one.
         guard Geo.metres(from, stop.coordinate) > 60 else { return }
         inFlight.insert(k)
         Task { [weak self] in
+            guard await DirectionsBudget.shared.take() else {
+                // Too many requests queued ahead of this one. The labelled
+                // estimate stands, which is what it is for.
+                self?.inFlight.remove(k)
+                return
+            }
             let result = await Self.measure(from: from, to: stop.coordinate)
             guard let self else { return }
             inFlight.remove(k)
-            if let result { walks[k] = result }
+            if let result {
+                walks[k] = result
+                failures.recordSuccess(k)
+            } else {
+                failures.recordFailure(k)
+            }
         }
     }
 
