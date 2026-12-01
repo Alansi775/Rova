@@ -6,7 +6,7 @@ struct RootView: View {
     @EnvironmentObject var settings: Settings
     @EnvironmentObject var location: LocationService
     @EnvironmentObject var motion: VehicleAnimator
-
+    @Environment(\.scenePhase) private var scenePhase
     @State private var camera: MapCameraPosition = .region(
         MKCoordinateRegion(center: .init(latitude: 41.0, longitude: 28.70),
                            span: .init(latitudeDelta: 0.09, longitudeDelta: 0.09)))
@@ -74,6 +74,9 @@ struct RootView: View {
             .padding(.horizontal, RV.Space.l)
             .animation(.spring(response: 0.38, dampingFraction: 0.86),
                        value: engine.trackedVehicleDoorNo)
+            .sheet(isPresented: settingsFromMap) {
+                SettingsView().environmentObject(engine)
+            }
 
             VStack {
                 Spacer()
@@ -105,6 +108,8 @@ struct RootView: View {
         .safeAreaInset(edge: .bottom) { floatingCards }
         .animation(.spring(response: 0.4, dampingFraction: 0.88),
                    value: engine.tripDoorNo)
+        .animation(.spring(response: 0.4, dampingFraction: 0.88),
+                   value: engine.isSearchingForBus)
         .sheet(isPresented: tallSheet) {
             JourneySheet(detent: $detent, onFrame: frameJourney,
                          editing: $editing, showSettings: $showSettings,
@@ -256,6 +261,14 @@ struct RootView: View {
                     for: j, leadMinutes: settings.notifyBeforeMinutes)
             }
         }
+        // Coming back to the app is a request for current data. Without this
+        // the poll stayed frozen from the moment it was backgrounded, fixes
+        // aged past the fifteen-minute limit, and the buses vanished until
+        // the rider searched again by hand.
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active else { return }
+            Task { await engine.refresh(force: true) }
+        }
     }
 
     private var detentHeight: CGFloat {
@@ -288,6 +301,12 @@ struct RootView: View {
             replan()
         }
     }
+    /// Settings while no trip is running. The journey sheet owns this flag
+    /// during a trip; two presenters for one Bool means two sheets or none.
+    private var settingsFromMap: Binding<Bool> {
+        Binding(get: { showSettings && engine.tripDoorNo == nil },
+                set: { showSettings = $0 })
+    }
 
     /// Open the place search.
     ///
@@ -302,7 +321,10 @@ struct RootView: View {
     /// an answer in it was worse than no card: it showed routes from the new
     /// origin to a destination the rider had already cleared.
     private func beginSearch(_ which: EndpointEdit) {
-        if sheet { editing = which } else { searchFromMap = which }
+        // `editing` is presented by JourneySheet, which now exists only
+        // during a trip. Routing a search through it the rest of the time
+        // set a flag nothing was listening to, so the field did not respond.
+        if engine.tripDoorNo != nil { editing = which } else { searchFromMap = which }
     }
 
     /// A place was chosen while the card was hidden.
@@ -364,7 +386,14 @@ struct RootView: View {
     /// The bus cards, floating over the map.
     @ViewBuilder
     private var floatingCards: some View {
-        if sheet, engine.tripDoorNo == nil, !engine.busCards.isEmpty {
+        if sheet, engine.tripDoorNo == nil, engine.isSearchingForBus {
+            // Say so, rather than leaving the strip blank. An empty bottom of
+            // the screen reads as "nothing found"; this reads as "working".
+            SearchingForBusPill(lines: engine.searchingLines,
+                                blockedReason: engine.searchBlockedReason)
+                .padding(.bottom, RV.Space.m)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if sheet, engine.tripDoorNo == nil, !engine.busCards.isEmpty {
             BusCarousel(now: Date()) { card in
                 engine.choose(card)
                 engine.startTrip(card.doorNo)
@@ -469,12 +498,17 @@ struct RootView: View {
     }
 
     private func frameJourney() {
-        var pts: [CLLocationCoordinate2D] = [settings.home.coordinate, settings.destination.coordinate]
+        // Only ends that exist. An unset place is lat 0, lon 0 — the Gulf of
+        // Guinea — and including it stretched the frame from Istanbul to the
+        // equator, which is why a fresh launch showed the whole world.
+        var pts: [CLLocationCoordinate2D] = [settings.home, settings.destination]
+            .filter{ !$0.name.isEmpty }
+            .map(\.coordinate)
         if let j = engine.focusedJourney {
             pts += j.option.legs.flatMap(\.shape)
             pts += engine.mapVehicles.map(\.coordinate)
         }
-        guard let r = region(fitting: pts) else { return }
+        guard let r = region(fitting: pts) else { showMyArea(); return }
         withAnimation(.easeInOut(duration: 0.65)) { camera = .region(r) }
     }
 

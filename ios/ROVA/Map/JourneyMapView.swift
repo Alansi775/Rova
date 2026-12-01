@@ -23,6 +23,17 @@ struct JourneyMapView: View {
     /// bus, and would hide the one motion that matters — the vehicle's.
     @State private var drawProgress: Double = 1
     @State private var drawnJourneyID: UUID?
+
+    /// Offset of the dash pattern on a route with no live bus on it, in
+    /// points. Crawling the dashes along the line says "still looking" with
+    /// the route itself, so the answer is where the rider is already looking
+    /// rather than only in a label at the bottom of the screen.
+    ///
+    /// It is driven by a timer that exists *only while searching* — an
+    /// always-on 15 Hz tick to animate something nobody is waiting for would
+    /// cost battery on a phone in a pocket for the whole ride.
+    @State private var dashPhase: CGFloat = 0
+    @State private var searchTimer: Timer?
     @EnvironmentObject var motion: VehicleAnimator
 
     @Binding var camera: MapCameraPosition
@@ -106,9 +117,10 @@ struct JourneyMapView: View {
                 Annotation("", coordinate: settings.home.coordinate, anchor: .bottom) {
                     EndpointMarker(symbol: "house.fill", tint: RV.Color.ink, label: settings.home.name)
                 }
-                Annotation("", coordinate: settings.destination.coordinate, anchor: .bottom) {
-                    EndpointMarker(symbol: "flag.checkered", tint: RV.Color.accent,
-                                   label: settings.destination.name)
+                if !settings.destination.name.isEmpty {
+                    Annotation("", coordinate: settings.destination.coordinate, anchor: .bottom) {
+                        EndpointMarker(symbol: "flag.checkered", tint: RV.Color.accent, label: settings.destination.name)
+                    }
                 }
             }
             .mapStyle(.standard(pointsOfInterest: .excludingAll, showsTraffic: false))
@@ -141,6 +153,33 @@ struct JourneyMapView: View {
         .onAppear {
             requestWalks()
             animateRouteIn(journey?.option.id)
+            setSearchAnimation(engine.isSearchingForBus)
+        }
+        .onChange(of: engine.isSearchingForBus) { _, on in setSearchAnimation(on) }
+        .onDisappear { setSearchAnimation(false) }
+    }
+
+    /// Start or stop the crawling dash, and nothing in between.
+    ///
+    /// The timer is created when the search begins and invalidated the moment
+    /// a bus reports in, so a phone in a pocket on a forty-minute ride is not
+    /// waking fifteen times a second to redraw a line that is no longer
+    /// dashed.
+    private func setSearchAnimation(_ on: Bool) {
+        guard on else {
+            searchTimer?.invalidate()
+            searchTimer = nil
+            dashPhase = 0
+            return
+        }
+        guard searchTimer == nil else { return }
+        searchTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 15.0,
+                                           repeats: true) { _ in
+            Task { @MainActor in
+                // One dash plus one gap is 19 points; wrapping there keeps the
+                // crawl seamless instead of snapping back.
+                dashPhase = (dashPhase - 1.4).truncatingRemainder(dividingBy: 19)
+            }
         }
     }
 
@@ -293,7 +332,13 @@ struct JourneyMapView: View {
                     .stroke(live ? RV.Color.accent : RV.Color.accent.opacity(0.55),
                             style: .init(lineWidth: live ? 5 : 4, lineCap: .round,
                                          lineJoin: .round,
-                                         dash: live ? [] : [10, 9]))
+                                         dash: live ? [] : [10, 9],
+                                         // Crawls only while ROVA is actually
+                                         // waiting on a position. A route that
+                                         // is dashed because the line has
+                                         // stopped running for the night is
+                                         // still, because nothing is coming.
+                                         dashPhase: live ? 0 : dashPhase))
             } else if leg.shape.count >= 2 {
                 // Walking: grey, thin, round dots. Deliberately the least
                 // like a bus route of anything drawn here.

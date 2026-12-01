@@ -36,8 +36,11 @@ actor BackendClient {
 
     private let session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
-        c.timeoutIntervalForRequest = 8
-        c.timeoutIntervalForResource = 12
+        // A tunnel to a Mac on the same city's network either answers in well
+        // under a second or is not there. Eight seconds was not patience, it
+        // was a stall the rider paid for with a blank map.
+        c.timeoutIntervalForRequest = 4
+        c.timeoutIntervalForResource = 6
         c.waitsForConnectivity = false
         return URLSession(configuration: c)
     }()
@@ -82,7 +85,11 @@ actor BackendClient {
     func vehicles(line: String, watch: Bool) async throws -> [Vehicle] {
         guard isAvailable else { throw Err.unavailable }
         do {
-            if watch { _ = try? await send(request("v1/watch/\(line)", method: "POST")) }
+            // The watch hint is best-effort, but its failure is not. Swallowing
+            // it with `try?` meant a dead backend was told nothing: the hint
+            // timed out on every poll, for every watched line, and never once
+            // counted towards the backoff that exists to stop exactly that.
+            if watch { _ = try await send(request("v1/watch/\(line)", method: "POST")) }
             let data = try await send(request("v1/lines/\(line)/vehicles", method: "GET"))
             let decoded = try JSONDecoder().decode(Payload.self, from: data)
             let vehicles = decoded.vehicles.compactMap { $0.toVehicle(line: decoded.lineCode) }
@@ -92,14 +99,31 @@ actor BackendClient {
             lastOutcome = "ok"
             return vehicles
         } catch {
-            failures += 1
-            lastOutcome = error.localizedDescription
-            // Back off rather than hammering a Mac that is asleep.
-            if failures >= 2 {
-                mutedUntil = Date().addingTimeInterval(min(300, Double(failures) * 45))
-            }
+            noteFailure(error)
             throw error
         }
+    }
+
+    /// Step the backoff after a failed call.
+    ///
+    /// The delay has to grow past the poll interval or it suppresses nothing.
+    /// A flat 45 seconds against a ~70-second poll meant the mute had always
+    /// expired by the time the next refresh came round, so a backend whose
+    /// hostname no longer resolved was retried on every single poll, for every
+    /// watched line, forever — which is what the device log showed.
+    private func noteFailure(_ error: Error) {
+        failures += 1
+        lastOutcome = error.localizedDescription
+        // Back off on the *first* failure, not the second. The backend is an
+        // optimisation — it pays İETT's quota so the phone can ask more often
+        // — and it is never the only way to read a position. So one refusal
+        // is already enough reason to prefer İETT for a while, and insisting
+        // on a second costs the rider the full request timeout on every line
+        // in the plan before anything is tried.
+        //
+        // 90s, 3m, 6m, 12m, then a quarter of an hour and no further.
+        let delay = min(900, 90 * pow(2, Double(failures - 1)))
+        mutedUntil = Date().addingTimeInterval(delay)
     }
 
     private func send(_ r: URLRequest) async throws -> Data {

@@ -37,7 +37,8 @@ struct SettingsView: View {
                   footer: { Text("Stops and lines come from the İETT UlasimAnaVeri service. Timetables and stop sequences come from the İBB Open Data GTFS feed.") }
 
                 Section {
-                    row("Requests left this hour", "\(engine.requestsLeft) / 80")
+                    row("Requests left this hour",
+                        "\(engine.requestsLeft) / \(IETTLiveClient.hourlyLimit)")
                     row("Last refresh", engine.lastRefresh.map(Fmt.clock) ?? "—")
                     if let p = engine.liveProblem {
                         Text(p).font(.rvCaption).foregroundStyle(RV.Color.stale)

@@ -14,7 +14,24 @@ final class JourneyEngine: ObservableObject {
     @Published private(set) var isRefreshing = false
     @Published private(set) var lastRefresh: Date?
     @Published private(set) var liveProblem: String?
-    @Published private(set) var requestsLeft: Int = 80
+    @Published private(set) var requestsLeft: Int = IETTLiveClient.hourlyLimit
+
+    /// When İETT will let us ask again — whether because our own hourly
+    /// budget is spent or because İETT's gateway is refusing us.
+    @Published private(set) var quotaBlockedUntil: Date?
+
+    /// Why no bus has appeared, when the reason is not "still looking".
+    ///
+    /// The searching pill was written for a line that is simply quiet. It is
+    /// the wrong thing to show when we are not asking at all, and a rider who
+    /// waits on a spinner that can never resolve has been misled by the app
+    /// rather than by İETT.
+    var searchBlockedReason: String? {
+        guard let until = quotaBlockedUntil, until > Date() else { return nil }
+        let minutes = max(1, Int(until.timeIntervalSinceNow / 60))
+        return "İETT is not accepting more requests right now. Live positions "
+             + "resume in about \(minutes) min."
+    }
 
     /// Where the positions on screen came from, most recently.
     enum LiveSource: Equatable { case none, backend, direct }
@@ -243,11 +260,41 @@ final class JourneyEngine: ObservableObject {
         if let l = focusedJourney?.option.busLegs.first?.lineCode, seen.insert(l).inserted {
             out.append(l)
         }
-        for j in journeys.prefix(4) {
-            for l in j.option.lineCodes where seen.insert(l).inserted { out.append(l) }
+        // Every planned option's lines, shortest walk to the boarding stop
+        // first.
+        //
+        // This used to be `journeys.prefix(4)`, and `journeys` is sorted by
+        // door-to-door time — which needs a live ETA. A line with no vehicle
+        // data therefore sorted last, was cut by the prefix, and so was never
+        // fetched; never being fetched, it never got data. A bus that would
+        // have reached the rider *first* stayed invisible for exactly as long
+        // as it stayed quiet, which is the whole time.
+        //
+        // Walking distance to the stop is known from the bundle without a
+        // single request, so ordering by it cannot be starved that way.
+        let byWalk = options.sorted {
+            ($0.legs.first(where: { $0.kind == .walk })?.seconds ?? 0)
+                < ($1.legs.first(where: { $0.kind == .walk })?.seconds ?? 0)
         }
-        return out
+        for o in byWalk {
+            for l in o.lineCodes where seen.insert(l).inserted { out.append(l) }
+        }
+        // Capped so the poll cannot spread itself so thin that the line the
+        // rider is actually watching goes stale. `tick` fetches the single
+        // most overdue line each cycle, and `interval(for:)` already gives
+        // the focused line a far shorter one.
+        return Array(out.prefix(Self.maxWatchedLines))
     }
+
+    /// How many lines may be watched at once.
+    ///
+    /// Eight covers the planner's six options plus their transfer legs in
+    /// practice, and stays inside the İETT budget on the direct path: at the
+    /// 600-second unfocused interval that is 48 requests an hour against a
+    /// ceiling of 75, leaving the focused line its own cadence. On the
+    /// backend path these cost no İETT quota at all, because the backend
+    /// ingests once and serves everyone.
+    static let maxWatchedLines = 8
 
     /// Is any vehicle on this line reporting a usable live position?
     ///
@@ -283,7 +330,17 @@ final class JourneyEngine: ObservableObject {
         // line can be pulled far more often — which is what keeps the map
         // feeling alive on mobile data.
         if liveSource == .backend { return focused ? 20 : 180 }
-        return focused ? 60 : 600
+        // Reading İETT ourselves, out of a 15-an-hour emergency allowance.
+        // The old 60 s focused poll was 60 requests an hour on its own, which
+        // spent the entire budget on steady polling and left nothing for the
+        // rider actually asking for something — and, together with the
+        // backend's share, put us over İETT's ceiling and got us blocked.
+        //
+        //     focused 300 s = 12/hour, others 1800 s = 2/hour each.
+        //
+        // This is slow enough to feel broken, and it should: it is the shape
+        // of a degraded app, not of a working one.
+        return focused ? 300 : 1800
     }
 
     func startLiveUpdates() {
@@ -328,6 +385,29 @@ final class JourneyEngine: ObservableObject {
         options.isEmpty && plannedOrigin != nil
     }
 
+    /// ROVA is still looking: a journey is wanted, but no bus on it is
+    /// reporting a position yet.
+    ///
+    /// This state used to be indistinguishable from failure. The rider set a
+    /// destination, the screen showed a route and no cards, and nothing said
+    /// whether the app was working or had given up — so he sat watching an
+    /// empty strip of map. Naming the state is what lets both the route and
+    /// the bottom of the screen say "still looking" instead of nothing.
+    var isSearchingForBus: Bool {
+        guard tripDoorNo == nil else { return false }
+        if isPlanning { return true }
+        guard plannedOrigin != nil else { return false }
+        if options.isEmpty { return false }   // that is "no route", not "searching"
+        return busCards.isEmpty
+    }
+
+    /// The lines ROVA is waiting on, for a sentence that names them.
+    var searchingLines: [String] {
+        var seen = Set<String>()
+        return options.prefix(4).compactMap { $0.busLegs.first?.lineCode }
+            .filter { seen.insert($0).inserted }
+    }
+
     /// One card per bus that can actually take the rider there.
     ///
     /// The map and the planner used to disagree about what counted. A rider
@@ -364,8 +444,46 @@ final class JourneyEngine: ObservableObject {
                                    option: j.option, walkSeconds: j.walkToStopSeconds))
             }
         }
-        return out.sorted { $0.eta.predictedMinutes < $1.eta.predictedMinutes }
+        return out.sorted { rank($0) < rank($1) }
     }
+
+    /// Where a card belongs in the list: the bus you should take comes first.
+    ///
+    /// Sorting on `predictedMinutes` alone put the wrong bus at the front
+    /// twice over.
+    ///
+    /// A **stalled** vehicle's minutes are a floor, not a prediction — the
+    /// card shows a dash and its Start is disabled — yet that floor is small,
+    /// so it sorted above every bus that was actually coming. And a bus that
+    /// passes the stop *before you can walk there* also has small minutes,
+    /// though you cannot catch it; the card says "Too soon to reach on foot"
+    /// and then sat at the head of the list.
+    ///
+    /// So the order is: buses you can catch, soonest first; then ones with no
+    /// usable estimate; then ones already out of reach. Within each group,
+    /// soonest still wins.
+    private func rank(_ c: BusCard) -> (Int, Double) {
+        let group: Int
+        if c.eta.isUnreliable      { group = 1 }
+        else if !c.isReachable     { group = 2 }
+        else                       { group = 0 }
+        return (group, c.eta.predictedMinutes)
+    }
+
+    // MARK: manual refresh pacing
+
+    /// How long to wait before a manual refresh can say anything new.
+    ///
+    /// İETT republishes a moving vehicle's position roughly every 70 seconds.
+    /// Pressing the button inside that window cannot return a newer fix, so
+    /// offering it is offering a refresh that is guaranteed to report "no
+    /// newer position yet" — which teaches the rider the button is broken.
+    /// Naming the wait instead says the opposite: the data has a cadence, and
+    /// this is where we are in it.
+    static let manualRefreshCooldown: TimeInterval = 70
+
+    /// When the refresh button becomes useful again. Nil when it is useful now.
+    @Published private(set) var refreshReadyAt: Date?
 
     /// Follow the bus on a card: it becomes the tracked vehicle, and its
     /// journey becomes the selected one, so the map draws the right route.
@@ -388,15 +506,19 @@ final class JourneyEngine: ObservableObject {
     /// force-quit and reopened, which was the only thing that cleared the
     /// finished trip. The rider found it before the code did.
     ///
-    /// Stale vehicles from the old route are dropped too, so the map cannot
-    /// show buses belonging to a journey that is over.
+    /// What is *not* dropped is the vehicles themselves. A measured position
+    /// is a fact about a bus, not about the journey we happened to be
+    /// planning when it arrived, and wiping the table here cost the rider
+    /// their Metrobüs: the new plan watched eight lines, the forced refresh
+    /// fetched three, and the other five were left with no data at all —
+    /// erased, then never re-asked. Positions age out on their own against
+    /// the staleness limit, which is the honest way for them to disappear.
+    /// `lastFetch` still clears, so every line is re-asked immediately.
     func planFresh(from: CLLocationCoordinate2D, to: CLLocationCoordinate2D) async {
         if tripDoorNo != nil || onBoardDoorNo != nil { endTrip() }
         selected = nil
         trackedVehicleDoorNo = nil
-        vehicles = [:]
         lastFetch = [:]
-        histories = [:]
         await plan(from: from, to: to, force: true)
     }
 
@@ -420,9 +542,12 @@ final class JourneyEngine: ObservableObject {
 
     /// Refresh the followed vehicle on demand.
     func refreshTrackedVehicle() async {
+        // Never spend a request that cannot come back with anything new.
+        if let ready = refreshReadyAt, ready > Date() { return }
         guard let door = trackedVehicleDoorNo ?? tripDoorNo,
               let line = vehicle(doorNo: door)?.lineCode else { return }
         let before = vehicle(doorNo: door)?.lastFix
+        refreshReadyAt = nextFixDue(after: before)
         manualRefresh = .working
         await fetch(line: line, force: true)
         recompute()
@@ -431,20 +556,65 @@ final class JourneyEngine: ObservableObject {
             manualRefresh = .failed("That bus is no longer reporting a position.")
             return
         }
+        // Re-anchor on what we actually hold now. If the fetch brought a
+        // newer fix, the next one is due 70s after *it*, not after the press.
+        refreshReadyAt = nextFixDue(after: after)
         if let before, after <= before {
             manualRefresh = .unchanged
         } else {
             manualRefresh = .newer(seconds: Int(Date().timeIntervalSince(after)))
         }
     }
+    /// When İETT could next plausibly have published, counted from the fix we
+    /// hold — not from the moment the rider pressed.
+    ///
+    /// Anchoring on the press was a quiet insult to the rider: with a fix
+    /// sixteen seconds old, İETT was due in fifty-four, and the button said
+    /// seventy. It made the app the slowest part of the chain.
+    ///
+    /// The floor is ours, not İETT's. When a fix is already overdue the next
+    /// one could land at any moment, and a button that can be held down is a
+    /// button that burns the hourly quota on identical answers.
+    private func nextFixDue(after fix: Date?) -> Date {
+        let anchor = (fix ?? Date()).addingTimeInterval(Self.manualRefreshCooldown)
+        return max(anchor, Date().addingTimeInterval(Self.minimumRequestGap))
+    }
+    
+    /// The shortest gap between two of our own manual requests.
+    static let minimumRequestGap: TimeInterval = 8
 
     func refresh(force: Bool = false) async {
         isRefreshing = true
         defer { isRefreshing = false }
-        for line in watchList.prefix(force ? 3 : 1) {
+        for line in watchList.prefix(await breadth(force: force)) {
             await fetch(line: line, force: force)
         }
         recompute()
+    }
+
+    /// How many lines one refresh may read, decided by who pays for it.
+    ///
+    /// A forced refresh is always something the rider did — a new destination,
+    /// a pull-to-refresh, a return to the app — so it should cover every line
+    /// the plan depends on. Against our own backend it can: the backend holds
+    /// İETT's quota, and the phone asking it eight times costs nothing.
+    ///
+    /// Against İETT directly it must not. That budget is 70 requests an hour
+    /// for the whole app, and eight per refresh spends it in eight refreshes —
+    /// which is an afternoon of ordinary testing. Once it is gone every line
+    /// returns `budgetExhausted`, no card can appear, and the screen sits on
+    /// "looking for a live bus" for the rest of the hour.
+    ///
+    /// That is exactly what happened when this was a flat eight: the backend
+    /// tunnel had died, every read fell through to İETT, and the hour's budget
+    /// was gone long before the rider wondered why no bus had ever appeared.
+    private func breadth(force: Bool) async -> Int {
+        guard force else { return 1 }
+        if await BackendClient.shared.isAvailable { return Self.maxWatchedLines }
+        // Reading İETT ourselves, against a 15-an-hour allowance: two lines
+        // per forced refresh leaves room for roughly one refresh every ten
+        // minutes alongside the background poll.
+        return 2
     }
 
     private func fetch(line: String, force: Bool = false) async {
@@ -472,14 +642,24 @@ final class JourneyEngine: ObservableObject {
             let v = try await IETTLiveClient.shared.vehicles(line: line, force: force)
             accept(v, for: line)
             liveSource = .direct
+            quotaBlockedUntil = nil
         } catch is CancellationError {
             // This app abandoned the request — a newer search replaced it, or
             // the screen went away. Nothing failed, so nothing is reported and
             // the line is left free to be fetched again immediately.
             return
         } catch {
-            if case LiveError.budgetExhausted = error {
-                // Silent: the scheduler simply waits.
+            // Both refusals mean the same thing to the rider — no bus can
+            // appear and nothing they do will change that for a while — so
+            // both must say so. Covering only our own budget and not İETT's
+            // own rate limit left the honest message unreachable in practice:
+            // a live test proved the limit being hit was İETT's, which is the
+            // branch that was still falling through to silence.
+            if case LiveError.budgetExhausted(let retryAfter) = error {
+                quotaBlockedUntil = Date().addingTimeInterval(max(0, retryAfter))
+            } else if case LiveError.rateLimited(let retryAfter) = error {
+                quotaBlockedUntil = Date().addingTimeInterval(max(0, retryAfter))
+                liveProblem = error.localizedDescription
             } else {
                 liveProblem = error.localizedDescription
             }
@@ -1012,7 +1192,20 @@ final class JourneyEngine: ObservableObject {
             || isAboard(riderPoint, shape: shape, cumulative: cum,
                         boardingAt: positions.first ?? 0)
         let point = (aboard ? riderPoint : nil) ?? v.coordinate
-        riderIsAboard = aboard
+        // Never assign a @Published straight from here.
+        //
+        // This is a computed property, and the map reads it inside its body.
+        // A plain `riderIsAboard = aboard` therefore published a change from
+        // within a view update: SwiftUI redrew, the redraw read this property
+        // again, which published again. The main thread spun until the
+        // watchdog killed the app — which is what pressing Start did, every
+        // time, with "Publishing changes from within view updates" in the log.
+        //
+        // Guarded so it only fires on a real change, and hopped to the next
+        // main-actor turn so it lands outside the update that is running.
+        if riderIsAboard != aboard {
+            Task { @MainActor [weak self] in self?.riderIsAboard = aboard }
+        }
         return TripProgressCalculator.progress(coordinate: point, shape: shape,
                                                stops: stops, stopPositions: positions)
     }

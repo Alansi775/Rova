@@ -39,11 +39,30 @@ actor IETTLiveClient {
     private let endpoint = URL(string: "https://api.ibb.gov.tr/iett/FiloDurum/SeferGerceklesme.asmx")!
     private let action = "http://tempuri.org/GetHatOtoKonum_json"
     private let session: URLSession
-    // The published ceiling is 100 requests/hour for this service. The gateway
-    // answers an over-quota request with a SOAP fault reading "Policy
-    // Falsified", so ROVA stays well under the line: one watched line polled at
-    // the 60 s source cadence is 60 requests/hour, leaving real headroom.
-    private let budget = RequestBudget(limitPerHour: 70)
+    // İETT's published ceiling is 100 requests/hour, and the gateway answers an
+    // over-quota caller with a SOAP fault reading "Policy Falsified".
+    //
+    // This used to be 70, with a comment arguing that 70 left "real headroom"
+    // under 100. The arithmetic was right and the premise was wrong: the quota
+    // is counted per key and per device, and ROVA has *two* callers sharing
+    // one. The backend allows itself 75 an hour and the phone allowed itself
+    // 70 — 145 against a ceiling of 100. Each half was individually careful
+    // and the pair was 45% over the line, which is how a system gets locked
+    // out while every component believes it is behaving.
+    //
+    // So this is no longer a co-equal share. The backend is the designed
+    // consumer: it holds the quota so the phone can read positions for free.
+    // The phone talking to İETT directly is the emergency path — the tunnel is
+    // down, the Mac is asleep — and an emergency path is meant to be thin.
+    //
+    //     backend 75 + phone 15 = 90, against 100.
+    //
+    // The remaining 10 absorbs retries and the backend's own forced reads.
+    // Fifteen an hour is deliberately not enough to feel good: the answer to a
+    // dead tunnel is to fix the tunnel, not to spend İETT's allowance pretending
+    // it is alive.
+    static let hourlyLimit = 15
+    private let budget = RequestBudget(limitPerHour: IETTLiveClient.hourlyLimit)
     private var throttledUntil: Date?
 
     /// Short-lived cache so several journey options sharing a line cost one call.
