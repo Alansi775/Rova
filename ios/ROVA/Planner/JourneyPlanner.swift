@@ -31,6 +31,22 @@ struct JourneyPlanner {
     var minRideAllowanceMetres: Double = 4000
     var maxTransferWalk: Double = 350
 
+    /// How many nearby stops may be used as an entrance to, or an exit from,
+    /// the network at each end of a journey.
+    ///
+    /// This was 30, and in a dense district 30 is not enough to reach the
+    /// stops that matter. Measured, Avcılar → Şişli: there are 62 stops
+    /// within a kilometre of Şişli, and every stop a Metrobüs can put you
+    /// down at falls *outside* the nearest 30 — so with a 30-stop cut, zero
+    /// of the 17 Metrobüs patterns serving that journey were usable, and the
+    /// planner offered two-bus itineraries of 68 to 107 minutes instead of
+    /// the corridor built to make that exact trip fast.
+    ///
+    /// The cut was invisible because it is not a distance: widening
+    /// `maxDestWalk` to 1500 m changed nothing, since the limit bites first.
+    /// Sixty recovers all 17; 120 adds none, so the extra work buys nothing.
+    static let accessStopLimit = 60
+
     struct Access { let stop: Stop; let metres: Double }
 
     func walkSeconds(_ metres: Double) -> Int { Int((metres * detourFactor / walkSpeed).rounded()) }
@@ -45,8 +61,8 @@ struct JourneyPlanner {
               to destination: CLLocationCoordinate2D,
               limit: Int = 6) -> [JourneyOption] {
 
-        let starts = access(near: origin, radius: maxOriginWalk, limit: 30)
-        let ends   = access(near: destination, radius: maxDestWalk, limit: 30)
+        let starts = access(near: origin, radius: maxOriginWalk, limit: Self.accessStopLimit)
+        let ends   = access(near: destination, radius: maxDestWalk, limit: Self.accessStopLimit)
         guard !starts.isEmpty, !ends.isEmpty else { return [] }
 
         let startWalk = Dictionary(starts.map { ($0.stop.code, $0.metres) }, uniquingKeysWith: min)

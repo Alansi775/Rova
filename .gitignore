@@ -25,3 +25,6 @@ data/raw/
 
 # Local backend credentials — never committed
 ios/ROVA/Resources/backend.json
+
+# Editor settings, local to one machine
+.vscode/
