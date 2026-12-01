@@ -73,22 +73,50 @@ final class SpokenGuidance: NSObject, AVSpeechSynthesizerDelegate {
     func demonstrate() { speak("Next stop announcements are on.") }
 
     private func speak(_ sentence: String) {
-        guard activateSession() else {
-            lastOutcome = .failed("The audio session could not be started.")
-            return
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard await activateSession() else {
+                lastOutcome = .failed("The audio session could not be started.")
+                return
+            }
+            playChime()
+
+            let utterance = AVSpeechUtterance(string: sentence)
+            utterance.voice = Self.bestEnglishVoice()
+            // A touch slower than default. Heard once, over traffic, through
+            // earbuds, by someone who may not speak English natively.
+            utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.94
+            utterance.preUtteranceDelay = 0.5       // let the chime finish
+            utterance.postUtteranceDelay = 0.2
+
+            pending = sentence
+            synth.speak(utterance)
+            watchForSilence(sentence)
         }
-        playChime()
+    }
 
-        let utterance = AVSpeechUtterance(string: sentence)
-        utterance.voice = Self.bestEnglishVoice()
-        // A touch slower than default. Heard once, over traffic, through
-        // earbuds, by someone who may not speak English natively.
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.94
-        utterance.preUtteranceDelay = 0.5       // let the chime finish
-        utterance.postUtteranceDelay = 0.2
-
-        pending = sentence
-        synth.speak(utterance)
+    /// Catch the failure where nothing is said and nothing complains.
+    ///
+    /// `synth.speak` can accept an utterance, fire no delegate callback, and
+    /// produce no sound — a voice the device reports but cannot actually use
+    /// does this. Until now that left `lastOutcome` reading `.never` while the
+    /// session stayed activated and the rider's music stayed ducked for the
+    /// rest of the ride, with nothing anywhere saying a word had been lost.
+    /// The rider found out by missing their stop.
+    ///
+    /// This cannot make the device speak. It makes the silence *visible*, in
+    /// the one place built to show it, and hands the music back.
+    private func watchForSilence(_ sentence: String) {
+        Task { @MainActor [weak self] in
+            // Generous: speech is slow, and a false alarm would be worse than
+            // a late one. Nothing this app says runs past twenty seconds.
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard let self, pending == sentence else { return }
+            pending = nil
+            lastOutcome = .failed("Nothing was heard — the device accepted the "
+                                  + "announcement but never spoke it.")
+            releaseSession()
+        }
     }
 
     /// A voice the device actually has.
@@ -107,27 +135,42 @@ final class SpokenGuidance: NSObject, AVSpeechSynthesizerDelegate {
 
     // MARK: audio session
 
-    @discardableResult
-    private func activateSession() -> Bool {
-        let session = AVAudioSession.sharedInstance()
-        do {
-            // `.duckOthers` lowers the music instead of stopping it, and
-            // `.spokenAudio` tells the system this is speech, so headphones
-            // and CarPlay treat it the way they treat navigation. No
-            // `.mixWithOthers`: this must be heard, not blended away.
-            try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-            try session.setActive(true)
-            return true
-        } catch {
-            return false
-        }
+    /// Activating a route is slow, blocking work, and iOS says so in the
+    /// console every time we do it here: *this method can lead to UI
+    /// unresponsiveness if called on the main thread*. On a phone it is tens
+    /// of milliseconds of a frozen map at the exact moment the rider is being
+    /// told to get off, which is the worst possible moment to stutter.
+    ///
+    /// So it happens off the main thread, and the caller waits for the answer
+    /// rather than guessing — the session really does have to be live before
+    /// anything is spoken.
+    private func activateSession() async -> Bool {
+        await Task.detached(priority: .userInitiated) {
+            let session = AVAudioSession.sharedInstance()
+            do {
+                // `.duckOthers` lowers the music instead of stopping it, and
+                // `.spokenAudio` tells the system this is speech, so
+                // headphones and CarPlay treat it the way they treat
+                // navigation. No `.mixWithOthers`: this must be heard, not
+                // blended away.
+                try session.setCategory(.playback, mode: .spokenAudio,
+                                        options: [.duckOthers])
+                try session.setActive(true)
+                return true
+            } catch {
+                return false
+            }
+        }.value
     }
 
     private func releaseSession() {
         // Hand the route back and tell other apps, so the music comes back up
-        // instead of staying ducked for the rest of the ride.
-        try? AVAudioSession.sharedInstance()
-            .setActive(false, options: .notifyOthersOnDeactivation)
+        // instead of staying ducked for the rest of the ride. Off the main
+        // thread for the same reason as activation.
+        Task.detached(priority: .utility) {
+            try? AVAudioSession.sharedInstance()
+                .setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     // MARK: the chime

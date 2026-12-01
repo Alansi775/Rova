@@ -77,16 +77,38 @@ final class NotificationCenterService: ObservableObject {
     }
 
     /// Re-plan all notifications for the journey currently being tracked.
+    ///
+    /// Nothing is cleared until there is something to put in its place.
+    ///
+    /// This used to begin with `clear()`, and that one line is why a rider
+    /// could watch a bus approach, lock the phone, and never be told it
+    /// arrived. Every guard below returns, so a single poll with no live fix
+    /// — a stale position, a backend that had gone away — wiped every pending
+    /// alert and scheduled no replacement. Lock the phone at that moment and
+    /// the app has nothing left to fire: not a late alert, not a wrong one,
+    /// silence.
+    ///
+    /// A pending alert built from a fix that was live forty seconds ago is far
+    /// better than that silence, and its text names the time it was computed
+    /// from, so it cannot mislead about how fresh it is.
     func schedule(for journey: LiveJourney, leadMinutes: Int) {
-        clear()
         guard authorized, let eta = journey.eta else { return }
 
-        // Never notify from data we no longer trust.
-        guard case .liveGPS = eta.state else {
-            if case .recentlyUpdated = eta.state {} else { return }
-            return
+        // Never notify from data we no longer trust. A fix that is merely a
+        // little old still counts: that is exactly the moment a waiting rider
+        // most needs telling, and refusing it was not caution but silence.
+        //
+        // The previous spelling of this guard returned on both branches, so
+        // `.recentlyUpdated` was rejected along with everything else and the
+        // allowance it was written to grant never existed.
+        switch eta.state {
+        case .liveGPS, .recentlyUpdated: break
+        default: return
         }
         guard eta.confidence != .low else { return }
+
+        // Past the guards, so the replacements are certain to be scheduled.
+        clear()
 
         let walkSeconds = journey.option.legs.first(where: { $0.kind == .walk })?.seconds ?? 0
         let arrivalIn = eta.predictedMinutes * 60
