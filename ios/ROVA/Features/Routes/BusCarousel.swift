@@ -45,24 +45,34 @@ struct BusCarousel: View {
             }
             .scrollTargetLayout()
             .padding(.horizontal, RV.Space.m)
+            .padding(.vertical, RV.Space.s)
         }
         .scrollTargetBehavior(.viewAligned)
         .scrollPosition(id: $centred)
         .scrollIndicators(.hidden)
         .sensoryFeedback(.selection, trigger: centred)
-        .frame(height: 176)
+        .fixedSize(horizontal: false, vertical: true)
         // Swiped here → the map goes to that bus.
         .onChange(of: centred) { _, door in
             guard let door, let card = cards.first(where: { $0.doorNo == door }) else { return }
             guard engine.trackedVehicleDoorNo != door else { return }
-            engine.choose(card)
+            // Once a trip is running this carousel is being torn down, and the
+            // scroll view's parting write is not a swipe.
+            guard engine.tripDoorNo == nil else { return }
+            // Leave the current update before touching the engine.
+            Task { @MainActor in engine.choose(card) }
         }
+        
         // Tapped on the map → this scrolls to its card.
         .onChange(of: engine.trackedVehicleDoorNo) { _, door in
             guard let door, centred != door else { return }
             withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) { centred = door }
         }
         .onAppear {
+            // Seed the scroll position only. Assigning it used to fire the
+            // onChange below, which selected the first bus and moved the map
+            // before the rider had touched anything.
+            guard centred == nil else { return }
             centred = engine.trackedVehicleDoorNo ?? cards.first?.doorNo
         }
     }
@@ -85,6 +95,8 @@ private struct BusCardView: View {
                     .font(.system(size: 13, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(RV.Color.inkMuted)
+                    .lineLimit(1)
+                    .fixedSize()
                 Spacer(minLength: 0)
                 StatePill(state: card.eta.state, compact: true)
                 if engine.trackedVehicleDoorNo == card.doorNo {
@@ -105,7 +117,8 @@ private struct BusCardView: View {
                         .font(.system(size: 11, weight: .semibold))
                     Text(change)
                         .font(.rvCaption)
-                        .lineLimit(2)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .foregroundStyle(RV.Color.inkMuted)
             }
@@ -146,7 +159,8 @@ private struct BusCardView: View {
                 Text("—").font(.rvNumeral(40)).foregroundStyle(RV.Color.inkFaint)
                 Text(card.eta.lowConfidenceReason ?? "Not moving — no usable estimate")
                     .font(.rvCaption).foregroundStyle(RV.Color.inkMuted)
-                    .lineLimit(2)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         } else {
             VStack(alignment: .leading, spacing: 2) {
