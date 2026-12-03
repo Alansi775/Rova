@@ -31,6 +31,9 @@ struct RootView: View {
     @State private var searchFromMap: EndpointEdit?
     /// Set when a line the rider named does not come past here.
     @State private var lineNotNearby: String?
+    @State private var showLinePicker = false
+    /// Set when a named line serves no journey to the chosen destination.
+    @State private var lineNotServing: String?
     /// The tall panel. It belongs to a trip in progress — the stop list, the
     /// progress bar, End — and to nothing else.
     private var tallSheet: Binding<Bool> {
@@ -65,7 +68,9 @@ struct RootView: View {
                        onEditOrigin: { beginSearch(.origin) },
                        onEditDestination: { beginSearch(.destination) },
                        onSwap: swap,
-                       onSettings: { showSettings = true })
+                       onSettings: { showSettings = true },
+                       line: engine.lineFilter ?? engine.watchedLineCode,
+                       onEditLine: { showLinePicker = true })
 
                 // The vehicle card used to appear up here, above the map,
                 // while the journey card sat below it: two separate panels
@@ -103,6 +108,21 @@ struct RootView: View {
             Text("No stop on that line is within a kilometre of you. Search "
                  + "for where you are going instead, and ROVA will work out "
                  + "which buses get you there.")
+        }
+        .sheet(isPresented: $showLinePicker) {
+            LinePicker(destination: settings.destination.name,
+                       current: engine.lineFilter ?? engine.watchedLineCode,
+                       onPick: { chooseLine($0) },
+                       onClear: { clearLine() })
+        }
+        .alert("\(lineNotServing ?? "") does not go to \(settings.destination.name)",
+               isPresented: Binding(get: { lineNotServing != nil },
+                                    set: { if !$0 { lineNotServing = nil } })) {
+            Button("OK", role: .cancel) { lineNotServing = nil }
+        } message: {
+            Text("No journey ROVA found uses that line. It is left as it was "
+                 + "rather than showing you a different bus, because you asked "
+                 + "for that one.")
         }
         .sheet(item: $searchFromMap) { which in
             SearchView(title: which == .origin ? "Starting point" : "Destination",
@@ -288,6 +308,25 @@ struct RootView: View {
     /// whole route and the buses running it, which is what was asked for. If
     /// nothing on that line comes within walking distance we say so, because
     /// an empty map is indistinguishable from a broken one.
+    /// Naming a line means two different things, and which one depends on
+    /// whether the rider has said where they are going.
+    private func chooseLine(_ line: BusLine) {
+        if settings.destination.name.isEmpty {
+            watchLine(line)
+        } else if !engine.restrictToLine(line.code) {
+            lineNotServing = line.code
+        }
+    }
+
+    private func clearLine() {
+        engine.restrictToLine(nil)
+        if engine.watchedLineCode != nil {
+            engine.clearJourney()
+            replan()
+        }
+        frameJourney()
+    }
+
     private func watchLine(_ line: BusLine) {
         guard let here = location.current?.coordinate
                 ?? engine.plannedOrigin else { return }
@@ -560,6 +599,9 @@ struct TopBar: View {
     var onEditDestination: () -> Void
     var onSwap: () -> Void
     var onSettings: () -> Void
+    /// What the rider has pinned to one line, if anything.
+    var line: String?
+    var onEditLine: () -> Void
 
     var body: some View {
         // Everything in the bar shares one piece of glass, so the four
@@ -579,6 +621,18 @@ struct TopBar: View {
                     text: destination.isEmpty ? "Where to?" : destination,
                     muted: destination.isEmpty,
                     action: onEditDestination)
+                // A line is not a place, so it gets its own field rather than
+                // competing with one. It also has to be nameable *while* a
+                // destination is set, which one shared box cannot express.
+                row(dot: AnyView(Image(systemName: "bus.fill")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(line == nil ? RV.Color.inkMuted
+                                                                 : RV.Color.accent)
+                                    .frame(width: 10, height: 10)),
+                    text: line ?? "Bus number",
+                    muted: line == nil,
+                    icon: line == nil ? "magnifyingglass" : "xmark.circle.fill",
+                    action: onEditLine)
             }
 
             VStack(spacing: RV.Space.s) {
@@ -601,6 +655,7 @@ struct TopBar: View {
     }
 
     private func row(dot: AnyView, text: String, muted: Bool = false,
+                     icon: String = "magnifyingglass",
                      action: @escaping () -> Void) -> some View {
         Button(action: { Haptic.tap(); action() }) {
             HStack(spacing: RV.Space.m) {
@@ -611,7 +666,7 @@ struct TopBar: View {
                 Spacer(minLength: 0)
                 // Says, without a word of instruction, that this is a field
                 // you can type a place into.
-                Image(systemName: "magnifyingglass")
+                Image(systemName: icon)
                     .font(.system(size: 12, weight: .semibold))
                     .opacity(0.45)
             }

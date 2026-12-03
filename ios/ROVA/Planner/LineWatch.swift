@@ -25,15 +25,50 @@ enum LineWatch {
     /// planner's question, not this one.
     static let maxWalkToLine: Double = 1200
 
+    /// Build a watch for `line` from where the rider is — one per direction.
+    ///
+    /// Both directions, because we cannot know which one the rider wants and
+    /// picking for them fails silently. A line runs out and back along the
+    /// same road: choosing the single nearest stop picks one direction by an
+    /// accident of which kerb is closer, and if every bus currently running
+    /// happens to be on the other variant the rider gets an empty screen that
+    /// says "looking for a live bus" while the app holds thirty-two positions
+    /// for the line they named. Offering both lets the cards fill from
+    /// whichever direction actually has buses coming.
+    ///
+    /// Empty when no stop on the line is within walking distance, which is a
+    /// real answer and not a failure: the line exists, it just does not come
+    /// past here.
+    static func options(line: String,
+                        from origin: CLLocationCoordinate2D,
+                        store: TransitStore = .shared) -> [JourneyOption] {
+        // "D" is gidiş and "G" is dönüş; anything else is kept under its own
+        // key rather than being forced into one of the two.
+        var byDirection: [String: JourneyOption] = [:]
+        for p in store.patterns(ofLine: line) where byDirection[p.direction] == nil {
+            if let o = option(line: line, from: origin,
+                              directions: [p.direction], store: store) {
+                byDirection[p.direction] = o
+            }
+        }
+        // Nearest boarding stop first: that is the bus the rider is most
+        // likely to mean, and the map frames the first option.
+        return byDirection.values.sorted {
+            let a = $0.busLegs.first?.boardStop?.coordinate
+            let b = $1.busLegs.first?.boardStop?.coordinate
+            return Geo.metres(origin, a ?? origin) < Geo.metres(origin, b ?? origin)
+        }
+    }
+
     /// Build a watch for `line` from where the rider is.
     ///
-    /// Returns nil when no stop on the line is within walking distance, which
-    /// is a real answer and not a failure: the line exists, it just does not
-    /// come past here.
+    /// Returns nil when no stop on the line is within walking distance.
     static func option(line: String,
                        from origin: CLLocationCoordinate2D,
+                       directions: Set<String>? = nil,
                        store: TransitStore = .shared) -> JourneyOption? {
-        let patterns = store.patterns(ofLine: line)
+        var patterns = store.patterns(ofLine: line)
+        if let directions { patterns = patterns.filter { directions.contains($0.direction) } }
         guard !patterns.isEmpty else { return nil }
 
         // The best pattern is the one that comes nearest the rider, and the

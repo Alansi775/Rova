@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import CoreLocation
+import Combine
 
 /// Orchestrates planning, live polling and ETA computation.
 @MainActor
@@ -117,7 +118,60 @@ final class JourneyEngine: ObservableObject {
     /// can be measured rather than estimated.
     private(set) var plannedOrigin: CLLocationCoordinate2D?
 
+    // MARK: derived state, computed once per change
+
+    /// Why these are memoised, and what happened without it.
+    ///
+    /// `journeys`, `routeContext`, `busCards` and `tripProgress` are computed
+    /// properties that the views read directly from `body`. Each one is real
+    /// work: `journeys` walks every option and then *sorts* them by
+    /// door-to-door time, so the comparator runs O(n log n) times and does a
+    /// departure lookup on each call; `routeContext` rebuilds a pattern's
+    /// geometry and its cumulative distances; and both `focusedJourney` and
+    /// `mapVehicles` reach through to `journeys` again, so a single read of
+    /// the vehicles on the map recomputed every journey several times over.
+    ///
+    /// SwiftUI evaluates `body` whenever anything it depends on changes, which
+    /// during a trip is constantly: a one-second countdown, a fifteen-frame
+    /// route animation, every position that arrives. The device recorded what
+    /// that cost on 2026-12-01:
+    ///
+    ///     Event: cpu usage
+    ///     CPU:   90 seconds cpu time over 122 seconds (74% cpu average),
+    ///            exceeding limit of 50% cpu over 180 seconds
+    ///
+    /// with every sampled stack inside SwiftUI's update cycle. That is the
+    /// "crash" a rider sees after pressing Start: the app does not fall over,
+    /// it saturates a core until the system stops it — on the one journey
+    /// where the phone is in a pocket and cannot be nursed.
+    ///
+    /// The cache is keyed on a revision bumped by `objectWillChange`, which
+    /// fires *before* any published change lands, so a memo can never outlive
+    /// the state it was computed from. These are plain stored properties, not
+    /// `@Published` ones: writing them from a getter publishes nothing and
+    /// cannot start the update loop that writing `riderIsAboard` here once did.
+    private var revision = 0
+    private var revisionWatch: AnyCancellable?
+
+    private var journeysMemo: (rev: Int, value: [LiveJourney])?
+    private var routeContextMemo: (rev: Int, value: RouteContext?)?
+    private var busCardsMemo: (rev: Int, value: [BusCard])?
+    private var tripProgressMemo: (rev: Int, value: TripProgress?)?
+
+    init() {
+        revisionWatch = objectWillChange.sink { [weak self] _ in
+            self?.revision &+= 1
+        }
+    }
+
     var journeys: [LiveJourney] {
+        if let m = journeysMemo, m.rev == revision { return m.value }
+        let value = computeJourneys()
+        journeysMemo = (revision, value)
+        return value
+    }
+
+    private func computeJourneys() -> [LiveJourney] {
         let all = options.map { o -> LiveJourney in
             let l = live[o.id]
             var j = LiveJourney(option: o, nearestETA: l?.eta, alternatives: l?.alternatives ?? [])
@@ -218,7 +272,8 @@ final class JourneyEngine: ObservableObject {
         let result = await Task.detached(priority: .userInitiated) {
             p.plan(from: from, to: to, limit: 6)
         }.value
-        options = result
+        unfilteredOptions = result
+        options = Self.applying(lineFilter, to: result)
         live = [:]
         countdownSubject = [:]
         countdownChanged = []
@@ -437,6 +492,13 @@ final class JourneyEngine: ObservableObject {
     }
 
     var busCards: [BusCard] {
+        if let m = busCardsMemo, m.rev == revision { return m.value }
+        let value = computeBusCards()
+        busCardsMemo = (revision, value)
+        return value
+    }
+
+    private func computeBusCards() -> [BusCard] {
         var seen = Set<String>()
         var out: [BusCard] = []
         for j in journeys {
@@ -509,14 +571,15 @@ final class JourneyEngine: ObservableObject {
     /// leaving the rider watching an empty map.
     @discardableResult
     func watchLine(_ line: String, from origin: CLLocationCoordinate2D) async -> Bool {
-        guard let option = LineWatch.option(line: line, from: origin) else {
-            return false
-        }
+        let built = LineWatch.options(line: line, from: origin)
+        guard !built.isEmpty else { return false }
+        lineFilter = nil
+        unfilteredOptions = []
         if tripDoorNo != nil || onBoardDoorNo != nil { endTrip() }
         plannedOrigin = origin
         watchedLineCode = line
-        options = [option]
-        selected = option
+        options = built
+        selected = built.first
         trackedVehicleDoorNo = nil
         live = [:]
         countdownSubject = [:]
@@ -527,9 +590,43 @@ final class JourneyEngine: ObservableObject {
         return true
     }
 
-    /// The line the rider asked to watch by name, if any. Cleared by planning
-    /// a journey, because a journey is a different question.
+    /// The line the rider asked to watch by name, if any.
     @Published private(set) var watchedLineCode: String?
+
+    /// Restrict a planned journey to one line the rider named.
+    ///
+    /// "I am going to İncirli and I know the 76D gets me there" is a real
+    /// question, and it is neither of the two the app could already answer.
+    /// With a destination set, naming a line does not throw the destination
+    /// away: it keeps the journeys that use that line and drops the rest, so
+    /// what is drawn is that bus's road to where the rider is going — not the
+    /// whole route it happens to run afterwards.
+    ///
+    /// Returns false when that line does not serve this journey, which is
+    /// worth saying out loud: the rider believes it does, and silently showing
+    /// them a different bus would let them act on a belief we know is wrong.
+    @discardableResult
+    func restrictToLine(_ line: String?) -> Bool {
+        guard let line else {
+            lineFilter = nil
+            selected = nil
+            recompute()
+            return true
+        }
+        guard unfilteredOptions.contains(where: {
+            $0.lineCodes.contains { $0.caseInsensitiveCompare(line) == .orderedSame }
+        }) else { return false }
+        lineFilter = line
+        selected = nil
+        recompute()
+        return true
+    }
+
+    /// Nil unless the rider named a line to narrow a planned journey.
+    @Published private(set) var lineFilter: String?
+
+    /// Every option the planner produced, before any line filter.
+    private var unfilteredOptions: [JourneyOption] = []
 
     /// Plan a new journey because the rider asked for one.
     ///
@@ -553,6 +650,9 @@ final class JourneyEngine: ObservableObject {
     /// `lastFetch` still clears, so every line is re-asked immediately.
     func planFresh(from: CLLocationCoordinate2D, to: CLLocationCoordinate2D) async {
         if tripDoorNo != nil || onBoardDoorNo != nil { endTrip() }
+        // A new destination is a new question; the old line filter was an
+        // answer to the previous one.
+        lineFilter = nil
         selected = nil
         trackedVehicleDoorNo = nil
         lastFetch = [:]
@@ -745,7 +845,27 @@ final class JourneyEngine: ObservableObject {
 
     func invalidateSchedules() { departureCache = [:] }
 
+    /// The options a line filter leaves, or all of them when there is none.
+    ///
+    /// Unknown lines are not silently dropped to nothing: `restrictToLine`
+    /// refuses a line that serves no option, so by the time this runs the
+    /// filter is known to match something.
+    private static func applying(_ line: String?,
+                                 to all: [JourneyOption]) -> [JourneyOption] {
+        guard let line else { return all }
+        let kept = all.filter { o in
+            o.lineCodes.contains { $0.caseInsensitiveCompare(line) == .orderedSame }
+        }
+        return kept.isEmpty ? all : kept
+    }
+
     private func recompute() {
+        if watchedLineCode == nil {
+            let filtered = Self.applying(lineFilter, to: unfilteredOptions)
+            if !unfilteredOptions.isEmpty, filtered.count != options.count {
+                options = filtered
+            }
+        }
         departureCache = [:]          // timetable answers age as the clock moves
         var next: [UUID: (ETA?, [ETA])] = [:]
         for o in options {
@@ -852,6 +972,13 @@ final class JourneyEngine: ObservableObject {
 
     /// Geometry of the bus leg currently on screen.
     var routeContext: RouteContext? {
+        if let m = routeContextMemo, m.rev == revision { return m.value }
+        let value = computeRouteContext()
+        routeContextMemo = (revision, value)
+        return value
+    }
+
+    private func computeRouteContext() -> RouteContext? {
         guard let leg = focusedJourney?.option.busLegs.first,
               let line = leg.lineCode, let board = leg.boardStop,
               let pid = leg.patternId else { return nil }
@@ -1186,6 +1313,13 @@ final class JourneyEngine: ObservableObject {
     /// the most convincing lie this app could tell, because it looks exactly
     /// like working live tracking.
     var tripProgress: TripProgress? {
+        if let m = tripProgressMemo, m.rev == revision { return m.value }
+        let value = computeTripProgress()
+        tripProgressMemo = (revision, value)
+        return value
+    }
+
+    private func computeTripProgress() -> TripProgress? {
         guard let door = tripDoorNo, let v = vehicle(doorNo: door),
               v.fixAge <= ETAEngine.liveFixAgeLimit,
               let ctx = routeContext else { return nil }
