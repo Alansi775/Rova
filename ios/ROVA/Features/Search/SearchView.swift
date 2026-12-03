@@ -4,6 +4,11 @@ import MapKit
 struct SearchView: View {
     let title: String
     var onPick: (Place) -> Void
+    /// Typing a line code is a different request from naming a place: it asks
+    /// to watch that line, not to travel to it. Nil where the screen has no
+    /// way to honour it, and the Lines section is then not offered at all
+    /// rather than shown and dead.
+    var onPickLine: ((BusLine) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var location: LocationService
@@ -73,13 +78,27 @@ struct SearchView: View {
                         }
                     }
                 } else {
+                    // Lines first. Someone who typed "76D" typed a line code,
+                    // and burying it under every stop whose name contains a
+                    // seven answers a question they did not ask.
+                    if let onPickLine, !model.lines.isEmpty {
+                        Section("Lines") {
+                            ForEach(model.lines) { line in
+                                Button {
+                                    onPickLine(line)
+                                    dismiss()
+                                } label: { lineRow(line) }
+                            }
+                        }
+                    }
                     ForEach(model.results) { r in
                         Button { choose(r.place) } label: {
                             row(r.title, r.subtitle, "mappin.and.ellipse")
                         }
                     }
-                    if model.results.isEmpty && !model.searching {
-                        Text("No places found").foregroundStyle(RV.Color.inkMuted)
+                    if model.results.isEmpty, model.lines.isEmpty, !model.searching {
+                        Text("No places or lines found")
+                            .foregroundStyle(RV.Color.inkMuted)
                     }
                 }
             }
@@ -87,7 +106,7 @@ struct SearchView: View {
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $model.query, placement: .navigationBarDrawer(displayMode: .always),
-                        prompt: "Search a place or address")
+                        prompt: "Place, address, or line number")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -99,6 +118,34 @@ struct SearchView: View {
 
     private func quick(_ t: String, _ icon: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) { row(t, "", icon) }
+    }
+
+    /// A line, named by where it runs rather than only by its code.
+    ///
+    /// The headsigns of its two directions say more than any distance would:
+    /// a rider recognises their bus by where it is going, and "76D" alone is
+    /// just the thing they already typed.
+    @ViewBuilder
+    private func lineRow(_ line: BusLine) -> some View {
+        let heads = TransitStore.shared.patterns(ofLine: line.code)
+            .map(\.headsign).filter { !$0.isEmpty }
+        HStack(spacing: RV.Space.m) {
+            LineBadge(code: line.code, compact: true)
+                .frame(minWidth: 22)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(line.name.isEmpty ? line.code : line.name)
+                    .font(.rvBody).foregroundStyle(RV.Color.ink).lineLimit(1)
+                if let first = heads.first {
+                    Text(heads.count > 1 ? "\(first) ⇄ \(heads[1])" : first)
+                        .font(.rvCaption).foregroundStyle(RV.Color.inkMuted)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+            Image(systemName: "dot.radiowaves.left.and.right")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(RV.Color.inkFaint)
+        }
     }
 
     /// A stop, with the lines that actually call there.
@@ -162,6 +209,7 @@ final class SearchModel: ObservableObject {
 
     @Published var query = "" { didSet { schedule() } }
     @Published private(set) var results: [Result] = []
+    @Published private(set) var lines: [BusLine] = []
     @Published private(set) var nearbyStops: [(Stop, Double)] = []
     @Published private(set) var searching = false
 
@@ -178,6 +226,10 @@ final class SearchModel: ObservableObject {
     private func schedule() {
         task?.cancel()
         let q = query.trimmingCharacters(in: .whitespaces)
+        // Lines resolve from the bundled database with no network and no
+        // debounce, so they appear on the first character typed — which is
+        // the whole point of knowing your line's number.
+        lines = Array(LineWatch.lines(matching: q).prefix(6))
         guard q.count >= 2 else { results = []; searching = false; return }
         searching = true
         task = Task { [region] in

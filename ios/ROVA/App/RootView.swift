@@ -29,6 +29,8 @@ struct RootView: View {
     @State private var originIsPinned = false
     /// The endpoint being searched for while the journey card is hidden.
     @State private var searchFromMap: EndpointEdit?
+    /// Set when a line the rider named does not come past here.
+    @State private var lineNotNearby: String?
     /// The tall panel. It belongs to a trip in progress — the stop list, the
     /// progress bar, End — and to nothing else.
     private var tallSheet: Binding<Bool> {
@@ -93,10 +95,19 @@ struct RootView: View {
         // settings are presented *by* the journey sheet instead: two `.sheet`
         // modifiers on the same view fight each other, which is what made the
         // journey card disappear for good after a search.
+        .alert("Line \(lineNotNearby ?? "") does not come past here",
+               isPresented: Binding(get: { lineNotNearby != nil },
+                                    set: { if !$0 { lineNotNearby = nil } })) {
+            Button("OK", role: .cancel) { lineNotNearby = nil }
+        } message: {
+            Text("No stop on that line is within a kilometre of you. Search "
+                 + "for where you are going instead, and ROVA will work out "
+                 + "which buses get you there.")
+        }
         .sheet(item: $searchFromMap) { which in
-            SearchView(title: which == .origin ? "Starting point" : "Destination") { place in
-                placeChosenFromMap(which, place)
-            }
+            SearchView(title: which == .origin ? "Starting point" : "Destination",
+                       onPick: { place in placeChosenFromMap(which, place) },
+                       onPickLine: { line in watchLine(line) })
             .environmentObject(location)
         }
         // Before a trip starts, the buses float over the map rather than
@@ -268,6 +279,22 @@ struct RootView: View {
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active else { return }
             Task { await engine.refresh(force: true) }
+        }
+    }
+
+    /// The rider named a line instead of a place.
+    ///
+    /// No destination is set and none is invented: the map shows the line's
+    /// whole route and the buses running it, which is what was asked for. If
+    /// nothing on that line comes within walking distance we say so, because
+    /// an empty map is indistinguishable from a broken one.
+    private func watchLine(_ line: BusLine) {
+        guard let here = location.current?.coordinate
+                ?? engine.plannedOrigin else { return }
+        Task {
+            let found = await engine.watchLine(line.code, from: here)
+            if found { frameJourney() }
+            else { lineNotNearby = line.code }
         }
     }
 

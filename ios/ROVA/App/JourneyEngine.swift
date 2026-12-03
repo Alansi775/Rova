@@ -180,6 +180,7 @@ final class JourneyEngine: ObservableObject {
 
     /// No destination, no journey — just the map and the buses on it.
     func clearJourney() {
+        watchedLineCode = nil
         options = []
         live = [:]
         selected = nil
@@ -210,6 +211,7 @@ final class JourneyEngine: ObservableObject {
         // action may replan — see `planFresh`, which is what choosing a new
         // destination calls.
         if tripDoorNo != nil && !force { return }
+        watchedLineCode = nil
         plannedOrigin = from
         isPlanning = true
         let p = planner
@@ -493,6 +495,41 @@ final class JourneyEngine: ObservableObject {
         refreshMotion()
         syncSocketSubscription()
     }
+
+    /// Watch a line the rider named, with no destination at all.
+    ///
+    /// Typing "76D" is a different question from "take me to Şişli", and it is
+    /// the one a rider at a stop they already know actually asks. It builds an
+    /// ordinary one-leg journey from their nearest stop on that line to the end
+    /// of the route, so the whole line is drawn and the cards carry real ETAs
+    /// to where they are standing — no special case anywhere downstream.
+    ///
+    /// Returns false when no stop on the line is within walking distance. That
+    /// is a true answer, not a failure, and the caller says so rather than
+    /// leaving the rider watching an empty map.
+    @discardableResult
+    func watchLine(_ line: String, from origin: CLLocationCoordinate2D) async -> Bool {
+        guard let option = LineWatch.option(line: line, from: origin) else {
+            return false
+        }
+        if tripDoorNo != nil || onBoardDoorNo != nil { endTrip() }
+        plannedOrigin = origin
+        watchedLineCode = line
+        options = [option]
+        selected = option
+        trackedVehicleDoorNo = nil
+        live = [:]
+        countdownSubject = [:]
+        countdownChanged = []
+        departureCache = [:]
+        lastFetch = [:]
+        await refresh(force: true)
+        return true
+    }
+
+    /// The line the rider asked to watch by name, if any. Cleared by planning
+    /// a journey, because a journey is a different question.
+    @Published private(set) var watchedLineCode: String?
 
     /// Plan a new journey because the rider asked for one.
     ///
