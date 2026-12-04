@@ -384,7 +384,7 @@ final class JourneyEngine: ObservableObject {
     /// the source refreshes buys nothing and spends the hourly quota, so the
     /// line being watched is polled at the source cadence and the rest much
     /// more slowly.
-    private func interval(for line: String) -> TimeInterval {
+    private func interval(for line: String, backgroundPoll: Bool = false) -> TimeInterval {
         let focused = line == focusedJourney?.option.busLegs.first?.lineCode
         // With the socket live, polling is a safety net rather than the means
         // of delivery: updates arrive as the backend ingests them. Keep a slow
@@ -394,6 +394,14 @@ final class JourneyEngine: ObservableObject {
         // line can be pulled far more often — which is what keeps the map
         // feeling alive on mobile data.
         if liveSource == .backend { return focused ? 20 : 180 }
+        // Reading İETT ourselves is not something to do on a timer at all.
+        //
+        // The background poll is what got this device blocked: whenever the
+        // tunnel died the phone quietly fell through to İETT and kept asking,
+        // on its own clock, on top of whatever the backend was spending. A
+        // rider who wants a fresh position while the backend is down can press
+        // refresh, and that is the only thing that should reach İETT from here.
+        if backgroundPoll { return .infinity }
         // Reading İETT ourselves, out of a 15-an-hour emergency allowance.
         // The old 60 s focused poll was 60 requests an hour on its own, which
         // spent the entire budget on steady polling and left nothing for the
@@ -434,7 +442,8 @@ final class JourneyEngine: ObservableObject {
     private func tick() async {
         // Pick the single most overdue line, so we never burst the İETT quota.
         let due = watchList
-            .map { ($0, (lastFetch[$0].map { Date().timeIntervalSince($0) } ?? .infinity) / interval(for: $0)) }
+            .map { ($0, (lastFetch[$0].map { Date().timeIntervalSince($0) } ?? .infinity)
+                        / interval(for: $0, backgroundPoll: true)) }
             .filter { $0.1 >= 1 }
             .sorted { $0.1 > $1.1 }
         guard let next = due.first?.0 else { return }

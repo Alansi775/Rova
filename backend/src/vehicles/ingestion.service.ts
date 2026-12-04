@@ -49,13 +49,17 @@ const MAX_FOCUSED = 1;
  * the phone showed "looking for a live bus" beside a status line claiming
  * thirty-two of them.
  *
- *     1 focused at 90 s   = 40/hour
- *     8 unfocused at 20 m = 24/hour
- *                           64/hour, leaving the phone's 15 and headroom.
+ *     1 focused at 120 s  = 30/hour
+ *     4 unfocused at 30 m =  8/hour
+ *                           38/hour, against a ceiling of 100.
+ *
+ * Deliberately far under, not just under. Being blocked costs a day of the
+ * app being useless, and the only thing that lifts it is time we do not
+ * control; a quota spent is worth far less than a quota kept.
  */
-const MAX_LINES = 8;
-const UNFOCUSED_INTERVAL_MS = 1_200_000;
-const FOCUSED_INTERVAL_MS = 90_000;
+const MAX_LINES = 4;
+const UNFOCUSED_INTERVAL_MS = 1_800_000;
+const FOCUSED_INTERVAL_MS = 120_000;
 
 @Injectable()
 export class IngestionService implements OnModuleInit {

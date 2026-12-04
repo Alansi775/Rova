@@ -55,13 +55,18 @@ actor IETTLiveClient {
     // The phone talking to İETT directly is the emergency path — the tunnel is
     // down, the Mac is asleep — and an emergency path is meant to be thin.
     //
-    //     backend 75 + phone 15 = 90, against 100.
+    //     backend 38 + phone 5 = 43, against 100.
+    //
+    // Both halves have come down since, because being blocked costs a whole
+    // day of the app being useless and only time lifts it. Five an hour is
+    // enough for a rider to press refresh a few times when the tunnel is
+    // down; it is not enough to poll on, and it is not meant to be.
     //
     // The remaining 10 absorbs retries and the backend's own forced reads.
     // Fifteen an hour is deliberately not enough to feel good: the answer to a
     // dead tunnel is to fix the tunnel, not to spend İETT's allowance pretending
     // it is alive.
-    static let hourlyLimit = 15
+    static let hourlyLimit = 5
     private let budget = RequestBudget(limitPerHour: IETTLiveClient.hourlyLimit)
     private var throttledUntil: Date?
 
