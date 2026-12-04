@@ -184,9 +184,27 @@ struct JourneyMapView: View {
     }
 
     /// Once a trip is running the map is about one bus, so the rest go away.
+    ///
+    /// And once the rider is on that bus, it is drawn where *they* are.
+    ///
+    /// They are inside it, so there is only one honest place for the marker,
+    /// and İETT's fix is not it: on 2026-12-03 the rider watched their own
+    /// blue dot sit five stops ahead of the bus they were sitting in. Two
+    /// markers for one vehicle, disagreeing, with the wrong one driving the
+    /// warnings.
     private var shownVehicles: [VehicleDisplay] {
         guard let trip = engine.tripDoorNo else { return motion.displays }
-        return motion.displays.filter { $0.doorNo == trip }
+        let own = motion.displays.filter { $0.doorNo == trip }
+        guard engine.onBoardDoorNo == trip,
+              let here = location.current?.coordinate else { return own }
+        return own.map { d in
+            var moved = d
+            moved.coordinate = here
+            // The lead is the gap between the marker and the last confirmed
+            // fix. There is no gap now: this *is* the confirmed position.
+            moved.leadMetres = 0
+            return moved
+        }
     }
 
     /// The route İETT publishes for this pattern.

@@ -156,7 +156,14 @@ final class JourneyEngine: ObservableObject {
     private var journeysMemo: (rev: Int, value: [LiveJourney])?
     private var routeContextMemo: (rev: Int, value: RouteContext?)?
     private var busCardsMemo: (rev: Int, value: [BusCard])?
-    private var tripProgressMemo: (rev: Int, value: TripProgress?)?
+    /// Keyed on the rider's position as well as the revision.
+    ///
+    /// Once aboard, progress is driven by the phone's own fix, and that fix
+    /// arrives through a closure rather than a published property — so nothing
+    /// bumps the revision when the rider moves. Memoised on the revision alone
+    /// it froze: the rider travelled and the Lock Screen did not. Rounded to
+    /// about a metre, so standing still still costs nothing.
+    private var tripProgressMemo: (rev: Int, here: String, value: TripProgress?)?
 
     init() {
         revisionWatch = objectWillChange.sink { [weak self] _ in
@@ -805,6 +812,15 @@ final class JourneyEngine: ObservableObject {
         requestsLeft = await IETTLiveClient.shared.remainingRequestsThisHour
     }
 
+    /// Test seam: hand the engine a plan without running the planner.
+    func acceptOptionsForTesting(_ o: [JourneyOption],
+                                 origin: CLLocationCoordinate2D) {
+        plannedOrigin = origin
+        unfilteredOptions = o
+        options = o
+        selected = o.first
+    }
+
     /// Test seam: push known positions in without touching the network.
     func injectForTesting(vehicles v: [Vehicle], line: String) {
         accept(v, for: line)
@@ -1103,10 +1119,26 @@ final class JourneyEngine: ObservableObject {
     /// A trip read from disk that has not been matched to a plan yet.
     private var pendingRestore: TripPersistence.Saved?
 
+    /// Start is the rider telling us they are on this bus.
+    ///
+    /// It used to leave `onBoardDoorNo` nil and wait to *observe* boarding
+    /// from GPS, and `board()` was called from nowhere at all — so on many
+    /// journeys the app never once believed the rider was aboard. Everything
+    /// that matters hangs off that belief: the Lock Screen activity, the
+    /// spoken warnings, and whose position the progress is measured from. A
+    /// rider pressed Start on the bus they were standing in and got silence
+    /// the whole way home, while the screen placed them five stops behind.
+    ///
+    /// Observation was the wrong instrument. It required the rider's fix to
+    /// be within 45 m of a route drawn as straight hops between stops, which
+    /// a real road is not, and to be past the boarding stop by İETT's reckoning
+    /// — a reckoning that can be a minute stale. Pressing Start is not a weak
+    /// signal to be confirmed by inference: it is the rider stating where they
+    /// are, which is the most reliable thing we will ever have.
     func startTrip(_ door: String) {
         tripDoorNo = door
         trackedVehicleDoorNo = door
-        onBoardDoorNo = nil
+        onBoardDoorNo = door
         refreshMotion()
         syncSocketSubscription()
         persistTrip()
@@ -1203,10 +1235,19 @@ final class JourneyEngine: ObservableObject {
     /// against your boarding stop, so it advances by itself — no button to
     /// forget to press.
     var tripPhase: TripPhase {
-        guard let door = tripDoorNo, let ctx = routeContext,
-              let v = vehicle(doorNo: door),
+        guard let door = tripDoorNo, let ctx = routeContext else { return .waiting }
+        // Aboard: the rider's own progress decides, not the vehicle's fix.
+        //
+        // This used to need a vehicle position before it would answer at all,
+        // so a bus that stopped reporting froze the phase — and with it the
+        // Lock Screen and every spoken warning — on a rider who was still
+        // very much moving.
+        if onBoardDoorNo == door {
+            if let p = tripProgress, p.stopsRemaining <= 0 { return .arrived }
+            return .riding
+        }
+        guard let v = vehicle(doorNo: door),
               let snap = Geo.snap(v.coordinate, to: ctx.shape) else { return .waiting }
-        if onBoardDoorNo == door { return .riding }
         guard let leg = focusedJourney?.option.busLegs.first,
               let alight = leg.alightStop else { return .waiting }
         let stops = store.patternStops(ctx.patternId)
@@ -1313,16 +1354,35 @@ final class JourneyEngine: ObservableObject {
     /// the most convincing lie this app could tell, because it looks exactly
     /// like working live tracking.
     var tripProgress: TripProgress? {
-        if let m = tripProgressMemo, m.rev == revision { return m.value }
+        let here = locationProvider?().map {
+            String(format: "%.5f,%.5f", $0.latitude, $0.longitude)
+        } ?? "-"
+        if let m = tripProgressMemo, m.rev == revision, m.here == here {
+            return m.value
+        }
         let value = computeTripProgress()
-        tripProgressMemo = (revision, value)
+        tripProgressMemo = (revision, here, value)
         return value
     }
 
     private func computeTripProgress() -> TripProgress? {
-        guard let door = tripDoorNo, let v = vehicle(doorNo: door),
-              v.fixAge <= ETAEngine.liveFixAgeLimit,
-              let ctx = routeContext else { return nil }
+        guard let door = tripDoorNo, let ctx = routeContext else { return nil }
+        // Aboard, the journey needs neither the vehicle nor a fresh fix for it.
+        //
+        // This required a live position no older than the staleness limit, and
+        // that requirement is what stopped the app working on the one thing it
+        // promises. Underground, out of signal, or simply when İETT went quiet,
+        // the fix aged out and progress became nil — so the Lock Screen froze
+        // and no stop was ever announced, while the rider's own phone knew
+        // exactly where they were the whole time.
+        //
+        // The route is on the device and the position is the phone's. Neither
+        // needs a network, so neither may be gated on one.
+        let aboardNow = onBoardDoorNo == door
+        let v = vehicle(doorNo: door)
+        if !aboardNow {
+            guard let v, v.fixAge <= ETAEngine.liveFixAgeLimit else { return nil }
+        }
         let shape = store.realShape(ctx.patternId) ?? ctx.shape
         let stops = tripStops()
         guard stops.count >= 2 else { return nil }
@@ -1362,7 +1422,18 @@ final class JourneyEngine: ObservableObject {
         let aboard = onBoardDoorNo == door
             || isAboard(riderPoint, shape: shape, cumulative: cum,
                         boardingAt: positions.first ?? 0)
-        let point = (aboard ? riderPoint : nil) ?? v.coordinate
+        // Once the rider says they are aboard, their phone is the better
+        // instrument and it is not close. İETT's fix is a third party's
+        // report of where the bus was; the phone is first-hand, current, and
+        // works with no signal at all. On 2026-12-03 the gap was five stops:
+        // the rider was at Küçükçekmece while the app, reading İETT, still
+        // had them approaching Florya.
+        //
+        // No tolerance test here. The rider has told us which bus they are
+        // on, so a fix that is briefly off the drawn line is GPS error or a
+        // route drawn as straight hops between stops — not evidence that they
+        // got off. Only a missing fix falls back to the vehicle.
+        guard let point = (aboard ? riderPoint : nil) ?? v?.coordinate else { return nil }
         // Never assign a @Published straight from here.
         //
         // This is a computed property, and the map reads it inside its body.

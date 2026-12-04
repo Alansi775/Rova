@@ -935,8 +935,17 @@ final class MotionTests: XCTestCase {
         let times = stops.compactMap(\.eta)
         XCTAssertEqual(times, times.sorted(), "arrival times must not go backwards")
 
-        // The bus is before the boarding stop, so the trip is still waiting.
-        XCTAssertEqual(engine.tripPhase, .waiting)
+        // Start means the rider is on this bus, whatever İETT's fix says.
+        //
+        // This asserted `.waiting` while the vehicle's reported position was
+        // still short of the boarding stop. That was the old contract and it
+        // is the bug: İETT's fix runs behind, so a rider who pressed Start on
+        // a bus they were standing in stayed "waiting" — and the Lock Screen
+        // activity and every spoken warning, which require `.riding`, never
+        // came. The phase now follows the rider, who is the one who knows.
+        XCTAssertEqual(engine.tripPhase, .riding,
+                       "pressing Start is the rider saying they are aboard")
+        XCTAssertEqual(engine.onBoardDoorNo, "TRIP-1")
         engine.endTrip()
         XCTAssertNil(engine.tripDoorNo)
         XCTAssertTrue(engine.tripStops().isEmpty)

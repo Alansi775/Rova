@@ -111,32 +111,56 @@ struct JourneyPlanner {
         }
 
         // ---- one transfer --------------------------------------------------
-        if options.count < limit {
+        // Always, not only when the direct rides came up short.
+        //
+        // Gating this on `options.count < limit` meant that six long walks to
+        // a direct bus suppressed every transfer, including the one a rider
+        // would obviously prefer: a short walk, a local bus, and one change.
+        // Enumerating costs a dictionary pass; the ranking below decides what
+        // actually survives.
+        if true {
             // downstream stops of boardable patterns
-            var reach: [String: (pid: String, boardIdx: Int, idx: Int, seconds: Int)] = [:]
+            //
+            // Each transfer stop keeps one way of getting to it, and the
+            // comparison has to be the same one the final ranking uses —
+            // walking included.
+            //
+            // It used to compare ride seconds alone, and that quietly deleted
+            // the good journeys. A rider with a stop 108 m from their door was
+            // sent 681 m up the road every time: the bus from the far stop
+            // happened to reach the interchange a minute or two sooner, so the
+            // near one was dropped here and the planner never saw it again. It
+            // was not ranked below the long walk; it was never a candidate.
+            var reach: [String: (pid: String, boardIdx: Int, idx: Int,
+                                 seconds: Int, cost: Int)] = [:]
             for (pid, b) in boardable {
                 let ps = stopsOf(pid)
                 guard b.idx < ps.count else { continue }
                 let base = ps[b.idx].offsetSec
+                let accessCost = walkSeconds(b.walk) + Int(b.walk / 4)
                 for i in (b.idx + 1)..<ps.count {
                     let code = ps[i].stopCode
                     let secs = max(60, ps[i].offsetSec - base)
-                    if reach[code] == nil || secs < reach[code]!.seconds {
-                        reach[code] = (pid, b.idx, i, secs)
+                    let cost = secs + accessCost
+                    if reach[code] == nil || cost < reach[code]!.cost {
+                        reach[code] = (pid, b.idx, i, secs, cost)
                     }
                 }
             }
             // upstream stops of alighting patterns
-            var arrive: [String: (pid: String, idx: Int, alightIdx: Int, seconds: Int)] = [:]
+            var arrive: [String: (pid: String, idx: Int, alightIdx: Int,
+                                  seconds: Int, cost: Int)] = [:]
             for (pid, a) in alightable {
                 let ps = stopsOf(pid)
                 guard a.idx < ps.count else { continue }
                 let end = ps[a.idx].offsetSec
+                let egressCost = walkSeconds(a.walk) + Int(a.walk / 4)
                 for i in 0..<a.idx {
                     let code = ps[i].stopCode
                     let secs = max(60, end - ps[i].offsetSec)
-                    if arrive[code] == nil || secs < arrive[code]!.seconds {
-                        arrive[code] = (pid, i, a.idx, secs)
+                    let cost = secs + egressCost
+                    if arrive[code] == nil || cost < arrive[code]!.cost {
+                        arrive[code] = (pid, i, a.idx, secs, cost)
                     }
                 }
             }
