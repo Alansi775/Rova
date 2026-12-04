@@ -33,7 +33,29 @@ const SOURCE_CADENCE_MS = 60_000;
  * of them, so at most this many lines can be kept near the source's cadence
  * at once; they share the interval between them.
  */
-const MAX_FOCUSED = 2;
+const MAX_FOCUSED = 1;
+
+/**
+ * How many lines may be ingested at all.
+ *
+ * This is arithmetic, not taste. İETT allows 100 requests an hour for the
+ * whole address, and every ingested line costs some of them for as long as
+ * the process runs.
+ *
+ * There was no cap. `onModuleInit` re-adopted every line seen in the last
+ * week, `LIMIT 40`, and on 2026-12-04 it was ingesting twelve — about 103
+ * requests an hour from the unfocused lines alone, before a single focused
+ * one. İETT blocked the address, the stored positions went days stale, and
+ * the phone showed "looking for a live bus" beside a status line claiming
+ * thirty-two of them.
+ *
+ *     1 focused at 90 s   = 40/hour
+ *     8 unfocused at 20 m = 24/hour
+ *                           64/hour, leaving the phone's 15 and headroom.
+ */
+const MAX_LINES = 8;
+const UNFOCUSED_INTERVAL_MS = 1_200_000;
+const FOCUSED_INTERVAL_MS = 90_000;
 
 @Injectable()
 export class IngestionService implements OnModuleInit {
@@ -74,8 +96,10 @@ export class IngestionService implements OnModuleInit {
           WHERE source_time > now() - interval '7 days'
           LIMIT 40`);
       for (const r of seen) {
+        if (this.lines.length >= MAX_LINES) break;
         if (r.line_code && !this.lines.includes(r.line_code)) this.lines.push(r.line_code);
       }
+      if (this.lines.length > MAX_LINES) this.lines.length = MAX_LINES;
     } catch {
       // A cold database is not a reason to refuse to start.
     }
@@ -159,11 +183,11 @@ export class IngestionService implements OnModuleInit {
    */
   private intervalFor(line: string): number {
     const focused = this.activeFocusSet;
-    if (!focused.includes(line)) return 420_000;
-    // Share the focused half of the budget between the focused lines, and
-    // never go below the source's own cadence — asking faster than İETT
+    if (!focused.includes(line)) return UNFOCUSED_INTERVAL_MS;
+    // Never below the source's own cadence — asking faster than İETT
     // publishes spends quota to receive the same fix twice.
-    return Math.max(SOURCE_CADENCE_MS, focused.length * SOURCE_CADENCE_MS);
+    return Math.max(SOURCE_CADENCE_MS,
+                    focused.length * FOCUSED_INTERVAL_MS);
   }
 
   get focus(): string | null { return this.activeFocus; }

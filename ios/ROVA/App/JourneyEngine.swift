@@ -772,7 +772,19 @@ final class JourneyEngine: ObservableObject {
                 let v = try await BackendClient.shared.vehicles(line: line, watch: watch)
                 accept(v, for: line)
                 liveSource = .backend
-                backendStatus = "Connected — \(v.count) vehicles on \(line)"
+                // Count what is usable, not what is stored.
+                //
+                // This said "Connected — 32 vehicles on 142ES" while every one
+                // of those fixes was days old and the screen beside it read
+                // "looking for a live bus". Both were true and together they
+                // were a lie: the rider was told the data was there and the
+                // app was failing to show it, when the data was simply not
+                // live. A count of rows is not a count of buses.
+                let usable = v.filter { $0.fixAge <= ETAEngine.liveFixAgeLimit }
+                backendStatus = usable.isEmpty
+                    ? "Connected — but no live position on \(line) "
+                      + "(newest \(Fmt.duration(Int(v.map(\.fixAge).min() ?? 0))) old)"
+                    : "Connected — \(usable.count) live on \(line)"
                 liveProblem = nil
                 return
             } catch {
