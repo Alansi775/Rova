@@ -226,7 +226,13 @@ struct JourneyMapView: View {
             // güzergah put a 34 km line across the map for a four-stop hop,
             // most of it road this journey never touches — and it buried the
             // part that matters among the part that does not.
-            if let board = leg.boardStop, let alight = leg.alightStop {
+            // The rider's own choice of where to get off, when they made
+            // one. Reading the leg's stop meant tapping an earlier stop
+            // changed the countdown and the warnings but left the map still
+            // drawing the road past it, which is the app disagreeing with
+            // itself on the one screen the rider is looking at.
+            if let board = leg.boardStop,
+               let alight = engine.effectiveAlightStop ?? leg.alightStop {
                 let ride = Geo.sliceBetween(real, from: board.coordinate,
                                             to: alight.coordinate)
                 if ride.count >= 2 { return ride }

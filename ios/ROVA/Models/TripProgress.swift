@@ -31,6 +31,16 @@ struct TripProgress: Equatable, Sendable {
     /// Metres along the whole pattern, for slicing the drawn route.
     let metresAlong: Double
 
+    /// How much of the *whole ride* is behind you: 0 where you got on, 1 at
+    /// the stop you get off.
+    ///
+    /// `fraction` answers a smaller question — where you are between the last
+    /// two stops — and a bar drawn from it resets to empty at every stop, so
+    /// it never shows the journey getting shorter. On a Lock Screen, glanced
+    /// at from a pocket, the useful question is how close the rider is to
+    /// their own destination.
+    let journeyFraction: Double
+
     /// How far past the last stop to count as "left it", so a bus idling at a
     /// stop does not flicker between before and after.
     static let departedThresholdMetres: Double = 25
@@ -114,6 +124,13 @@ enum TripProgressCalculator {
             ? 1 : 0
         let remaining = max(0, alightIndex - max(0, nextIndex) + 1 - arrivedAtNext)
 
+        // Across the whole ride: the first stop in the list is where the
+        // rider got on, the last is where they get off.
+        let start = stopPositions.first ?? 0
+        let end = stopPositions.last ?? start
+        let total = end - start
+        let journey = total > 1 ? min(1, max(0, (along - start) / total)) : 0
+
         return TripProgress(
             afterStopIndex: after,
             nextStop: next,
@@ -122,6 +139,7 @@ enum TripProgressCalculator {
             coordinate: snapped.point,
             stopsRemaining: remaining,
             nextStopETA: next?.eta,
-            metresAlong: along)
+            metresAlong: along,
+            journeyFraction: journey)
     }
 }

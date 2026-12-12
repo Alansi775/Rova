@@ -80,3 +80,39 @@ final class AlightChoiceTests: XCTestCase {
         XCTAssertTrue(engine.tripStops().isEmpty)
     }
 }
+
+/// The Lock Screen bar measures the whole ride, not the gap between stops.
+@MainActor
+final class JourneyFractionTests: XCTestCase {
+    func testTheBarMeasuresTheWholeRide() throws {
+        let engine = JourneyEngine()
+        let planner = JourneyPlanner(store: TransitStore.shared)
+        let home = DefaultJourney.origin.coordinate
+        guard let option = planner.plan(from: home,
+                                        to: DefaultJourney.destination.coordinate,
+                                        limit: 6).first(where: { !$0.busLegs.isEmpty }),
+              let leg = option.busLegs.first, let line = leg.lineCode,
+              let board = leg.boardStop, let alight = leg.alightStop else {
+            throw XCTSkip("no journey")
+        }
+        engine.acceptOptionsForTesting([option], origin: home)
+        engine.injectForTesting(vehicles: [
+            Vehicle(doorNo: "D-1", lat: board.lat, lon: board.lon, lineCode: line,
+                    patternId: leg.patternId ?? "", lineName: line, direction: "",
+                    lastFix: Date(), nearStopCode: nil)
+        ], line: line)
+        engine.startTrip("D-1")
+
+        engine.locationProvider = { board.coordinate }
+        let atStart = try XCTUnwrap(engine.tripProgress?.journeyFraction)
+        engine.locationProvider = { alight.coordinate }
+        let atEnd = try XCTUnwrap(engine.tripProgress?.journeyFraction)
+
+        // A bar built from the between-stops fraction empties again at every
+        // stop, so it never shows the journey getting shorter — which is the
+        // only thing it is glanced at for.
+        XCTAssertLessThan(atStart, 0.2, "barely started at the boarding stop")
+        XCTAssertGreaterThan(atEnd, 0.8, "nearly full at the alighting stop")
+        XCTAssertGreaterThan(atEnd, atStart)
+    }
+}

@@ -1645,7 +1645,11 @@ final class JourneyEngine: ObservableObject {
             previousStopName: p.previousStop?.name ?? "",
             stopsRemaining: p.stopsRemaining,
             arrivalAtAlight: onBoardETA.map { Date().addingTimeInterval($0.predictedMinutes * 60) },
-            fraction: p.fraction,
+            // The whole ride, not the gap between two stops: a bar that
+            // empties again at every stop never shows the journey getting
+            // shorter, which is the only thing a rider glancing at a Lock
+            // Screen wants from it.
+            fraction: p.journeyFraction,
             isLive: live)
         let line = leg.lineCode ?? ""
         let stop = alight.name
