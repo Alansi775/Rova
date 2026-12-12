@@ -160,9 +160,29 @@ struct TripView: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text("Stops").rvOverlineStyle()
                     .padding(.bottom, RV.Space.m)
+                // Tap a stop to get off there instead.
+                //
+                // The planner chooses the alighting stop by distance to the
+                // destination, and on 2026-12-13 it chose one too far: VİFA,
+                // where the stop before it was the one beside where the rider
+                // was going. Nothing in the data settles that, and the rider
+                // on the bus always knows better than a distance comparison.
+                // The bus and the trip stay exactly as they are; only the
+                // stop it ends at changes.
                 ForEach(Array(stops.enumerated()), id: \.element.id) { i, s in
-                    row(s, compact: false)
-                        .padding(.vertical, 5)
+                    Button {
+                        guard !s.passed, !s.isBoard else { return }
+                        Haptic.tap()
+                        engine.chooseAlightStop(s.code)
+                    } label: {
+                        row(s, compact: false)
+                            .padding(.vertical, 5)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(s.passed || s.isBoard)
+                    .accessibilityHint(s.isAlight ? "You get off here"
+                                                  : "Get off here instead")
                     // Between this stop and the next, when that is where the
                     // bus actually is. The gap in the list is the gap on the
                     // road, so "I am between 4 and 5" is visible rather than

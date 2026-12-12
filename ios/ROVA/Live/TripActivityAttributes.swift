@@ -22,6 +22,11 @@ struct TripActivityAttributes: ActivityAttributes {
     struct ContentState: Codable, Hashable {
         /// The stop the bus is heading for.
         let nextStopName: String
+        /// The stop just behind, so the Lock Screen can show which gap the
+        /// rider is in rather than a bare bar with no ends. A rider glancing
+        /// at a phone on a bus reads "between A and B" instantly and reads a
+        /// percentage not at all.
+        var previousStopName: String = ""
         /// Stops still to go before getting off. 0 means now.
         let stopsRemaining: Int
         /// Predicted arrival at the alighting stop, when one can be made.

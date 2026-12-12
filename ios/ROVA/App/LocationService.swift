@@ -8,6 +8,16 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
 
     private let manager = CLLocationManager()
 
+    /// Called on every fix, before anything SwiftUI does with it.
+    ///
+    /// A trip's progress is driven by the rider's own position, and in the
+    /// background SwiftUI is not evaluating anything — no view body runs, so
+    /// no `onChange` fires. Hanging the trip off view updates is why the Lock
+    /// Screen sat frozen until the app was opened, which the rider reported
+    /// as the Activity "never updating". Background location delivery does
+    /// wake the app; this hands that wake-up straight to the engine.
+    var onFix: ((CLLocation) -> Void)?
+
     override init() {
         super.init()
         manager.delegate = self
@@ -54,7 +64,10 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
         manager.allowsBackgroundLocationUpdates = true
         manager.pausesLocationUpdatesAutomatically = false
         manager.desiredAccuracy = kCLLocationAccuracyBest
-        manager.distanceFilter = 10
+        // Ten metres was a stop's worth of silence on a bus in traffic, and
+        // the Lock Screen only moves when a fix arrives. Five keeps the bar
+        // filling as the rider actually travels.
+        manager.distanceFilter = 5
         manager.startUpdatingLocation()
     }
 
@@ -76,7 +89,10 @@ final class LocationService: NSObject, ObservableObject, CLLocationManagerDelega
 
     nonisolated func locationManager(_ m: CLLocationManager, didUpdateLocations locs: [CLLocation]) {
         guard let l = locs.last else { return }
-        Task { @MainActor in self.current = l }
+        Task { @MainActor in
+            self.current = l
+            self.onFix?(l)
+        }
     }
 
     nonisolated func locationManager(_ m: CLLocationManager, didFailWithError error: Error) {}

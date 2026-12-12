@@ -247,6 +247,11 @@ struct RootView: View {
                 NotificationCenterService.shared.requestAuthorization()
             }
             engine.locationProvider = { location.current?.coordinate }
+            // Straight from Core Location to the engine, not through a view.
+            // In the background no `body` runs, so an `onChange` on the
+            // published position never fires — which is why the Lock Screen
+            // only moved when the app was opened.
+            location.onFix = { [weak engine] _ in engine?.riderMoved() }
             // Raise location tracking for the duration of a ride, so the app
             // keeps computing progress while the rider is in another app —
             // which is the normal case on a bus, not the exception.

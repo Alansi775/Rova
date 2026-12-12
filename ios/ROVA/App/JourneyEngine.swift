@@ -1170,12 +1170,32 @@ final class JourneyEngine: ObservableObject {
     }
 
     /// The rider has arrived. Everything goes back to how it was before Start.
+    /// The rider has arrived. Everything derived from the finished journey
+    /// goes with it.
+    ///
+    /// It used to clear only the trip itself and leave every cache that had
+    /// been filled during it — the options, the live ETAs, which vehicle each
+    /// countdown was about, the departure answers, any line the rider had
+    /// pinned. Setting a new destination then planned into a half-populated
+    /// engine and the screen stayed empty, and the only thing that cleared it
+    /// was force-quitting the app. The rider had to do that after every
+    /// single journey.
     func endTrip() {
         tripDoorNo = nil
         onBoardDoorNo = nil
         trackedVehicleDoorNo = nil
         selected = nil
         pendingRestore = nil
+        options = []
+        unfilteredOptions = []
+        live = [:]
+        countdownSubject = [:]
+        countdownChanged = []
+        departureCache = [:]
+        lastFetch = [:]
+        lineFilter = nil
+        watchedLineCode = nil
+        chosenAlightStopCode = nil
         tripStore.clear()
         NotificationCenterService.shared.resetTripWarnings()
         SpokenGuidance.shared.resetTrip()
@@ -1330,13 +1350,60 @@ final class JourneyEngine: ObservableObject {
     }
 
     /// The stops this bus calls at, from where it is now to where you get off.
+    /// Where the rider has said they will get off, overriding the plan.
+    ///
+    /// The planner picks an alighting stop from distance to the destination,
+    /// and on 2026-12-13 it picked one too far: VİFA, when İSTANBUL
+    /// BÜYÜKŞEHİR BELEDİYESİ — the stop before — was the one beside the
+    /// rider's destination. Nothing in the data makes that choice certainly
+    /// right, and the rider standing on the bus always knows better than a
+    /// distance comparison does. So they can say, and what they say wins.
+    @Published private(set) var chosenAlightStopCode: String?
+
+    /// The stop the trip actually ends at: the rider's choice if they made
+    /// one, otherwise the planner's.
+    var effectiveAlightStop: Stop? {
+        if let code = chosenAlightStopCode, let s = store.stop(code) { return s }
+        return focusedJourney?.option.busLegs.first?.alightStop
+    }
+
+    /// Get off somewhere else on the same ride.
+    ///
+    /// The bus does not change and neither does the trip: only where it ends.
+    /// Refused for a stop that is not ahead on this pattern, because getting
+    /// off behind you is not a thing we can usefully count down to.
+    @discardableResult
+    func chooseAlightStop(_ code: String) -> Bool {
+        guard let ctx = routeContext,
+              let leg = focusedJourney?.option.busLegs.first,
+              let board = leg.boardStop else { return false }
+        let ps = store.patternStops(ctx.patternId)
+        guard let bi = ps.firstIndex(where: { $0.stopCode == board.code }),
+              let ni = ps.firstIndex(where: { $0.stopCode == code }),
+              ni > bi else { return false }
+        chosenAlightStopCode = code
+        // The warnings are about a different stop now, so the ones already
+        // given for the old one must not suppress the new ones.
+        NotificationCenterService.shared.resetTripWarnings()
+        SpokenGuidance.shared.resetTrip()
+        recompute()
+        return true
+    }
+
     func tripStops() -> [TripStop] {
         guard let door = tripDoorNo, let ctx = routeContext,
-              let v = vehicle(doorNo: door),
               let leg = focusedJourney?.option.busLegs.first,
-              let board = leg.boardStop, let alight = leg.alightStop,
-              let pat = store.patterns[ctx.patternId],
-              let snap = Geo.snap(v.coordinate, to: ctx.shape) else { return [] }
+              let board = leg.boardStop,
+              let alight = effectiveAlightStop,
+              let pat = store.patterns[ctx.patternId] else { return [] }
+        // No live vehicle is not a reason to have no stop list.
+        //
+        // This required one, so the whole list vanished the moment the feed
+        // went quiet — on a rider who was sitting on the bus and could see
+        // perfectly well where they were. The stops and their order come from
+        // the bundle; only the predicted times need a vehicle.
+        let v = vehicle(doorNo: door)
+        let snap = v.flatMap { Geo.snap($0.coordinate, to: ctx.shape) }
 
         let ps = store.patternStops(ctx.patternId)
         guard let bi = ps.firstIndex(where: { $0.stopCode == board.code }),
@@ -1345,15 +1412,16 @@ final class JourneyEngine: ObservableObject {
 
         // Show a little of the road already behind the bus, so you can see
         // where it is coming from, then everything up to your stop.
-        let vehicleIndex = snap.segment + (snap.t >= 0.999 ? 1 : 0)
+        let vehicleIndex = snap.map { $0.segment + ($0.t >= 0.999 ? 1 : 0) } ?? bi
         let from = max(0, min(vehicleIndex - 1, bi))
         var out: [TripStop] = []
         var previousETA: Date?
         for i in from...ai {
             guard let st = store.stop(ps[i].stopCode) else { continue }
-            let predicted = eta.estimate(vehicle: v, pattern: pat, stopIndex: i,
-                                         history: histories[door])
-                .map { Date().addingTimeInterval($0.predictedMinutes * 60) }
+            let predicted = v.flatMap {
+                eta.estimate(vehicle: $0, pattern: pat, stopIndex: i,
+                             history: histories[door])
+            }.map { Date().addingTimeInterval($0.predictedMinutes * 60) }
             let gap = (predicted != nil && previousETA != nil)
                 ? Int(predicted!.timeIntervalSince(previousETA!).rounded()) : nil
             if predicted != nil { previousETA = predicted }
@@ -1511,10 +1579,28 @@ final class JourneyEngine: ObservableObject {
     /// countdown. A timer says "two minutes" whether or not the bus moved;
     /// standing up at the wrong stop because of a stale estimate is the
     /// failure this project exists to avoid.
+    /// A new GPS fix arrived. Drive the trip from it.
+    ///
+    /// The Lock Screen Activity, the spoken warnings and the progress bar all
+    /// hung off `recompute()`, which runs on the network poll. So in the
+    /// background, with no poll and no view updates, nothing moved: the rider
+    /// had to open the app to make the Activity catch up, which is the exact
+    /// opposite of what a Lock Screen Activity is for.
+    ///
+    /// Progress is measured from the rider's own position now, and this is
+    /// where that position arrives — including while the screen is off and
+    /// the phone is in a pocket. It costs no network and no quota.
+    func riderMoved() {
+        guard tripDoorNo != nil else { return }
+        // The progress memo is keyed on the position, so reading it here
+        // recomputes against the fix that just landed.
+        announceAlightWarnings()
+    }
+
     private func announceAlightWarnings() {
         guard tripDoorNo != nil, let p = tripProgress,
               let leg = focusedJourney?.option.busLegs.first,
-              let alight = leg.alightStop else { return }
+              let alight = effectiveAlightStop else { return }
         // Only once the rider is actually past their boarding stop: before
         // that, "two stops to go" is about a bus they are not on yet.
         guard tripPhase == .riding else { return }
@@ -1556,6 +1642,7 @@ final class JourneyEngine: ObservableObject {
         let live = vehicle(doorNo: door).map { $0.fixAge <= ETAEngine.liveFixAgeLimit } ?? false
         let state = TripActivityAttributes.ContentState(
             nextStopName: p.nextStop?.name ?? alight.name,
+            previousStopName: p.previousStop?.name ?? "",
             stopsRemaining: p.stopsRemaining,
             arrivalAtAlight: onBoardETA.map { Date().addingTimeInterval($0.predictedMinutes * 60) },
             fraction: p.fraction,

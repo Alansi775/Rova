@@ -90,12 +90,13 @@ struct TripLiveActivity: Widget {
                 .lineLimit(1).minimumScaleFactor(0.7)
 
             if context.state.isLive {
-                Text("Next: \(context.state.nextStopName)  ·  off at \(context.attributes.alightStopName)")
+                Text("off at \(context.attributes.alightStopName)")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                ProgressView(value: min(1, max(0, context.state.fraction)))
-                    .tint(.white)
+                BetweenStops(previous: context.state.previousStopName,
+                             next: context.state.nextStopName,
+                             fraction: context.state.fraction)
             } else {
                 // Said plainly rather than shown as a frozen countdown. A
                 // number that stopped updating looks exactly like a number
@@ -104,6 +105,55 @@ struct TripLiveActivity: Widget {
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
+        }
+    }
+}
+
+/// Where the rider is between two stops, and which way they are going.
+///
+/// A bare `ProgressView` says how full something is, which is not the
+/// question. The rider wants to know *which gap they are in* and *which way
+/// they are pointing* — the same thing the stops list in the app answers with
+/// "You are here / Next: …". A plain bar left them working it out, and when
+/// they walked back from a stop it had no way to show them going backwards.
+///
+/// The marker is an arrow, so direction is stated rather than implied, and it
+/// sits at the measured fraction: when the rider moves back along the route,
+/// it moves back too.
+struct BetweenStops: View {
+    let previous: String
+    let next: String
+    let fraction: Double
+
+    private var clamped: Double { min(1, max(0, fraction)) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            GeometryReader { geo in
+                let w = geo.size.width
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.white.opacity(0.22)).frame(height: 4)
+                    Capsule().fill(.white).frame(width: max(2, w * clamped), height: 4)
+                    Image(systemName: "arrowtriangle.right.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white)
+                        // Kept inside the track at both ends, so the arrow is
+                        // never half off the edge at 0 or 1.
+                        .offset(x: min(w - 9, max(0, w * clamped - 4.5)))
+                }
+                .frame(height: 12)
+            }
+            .frame(height: 12)
+
+            HStack(spacing: 6) {
+                Text(previous.isEmpty ? "—" : previous)
+                    .lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 4)
+                Text(next)
+                    .lineLimit(1).truncationMode(.head)
+            }
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(.secondary)
         }
     }
 }

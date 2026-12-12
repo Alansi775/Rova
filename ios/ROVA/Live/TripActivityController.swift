@@ -29,7 +29,14 @@ actor TripActivityController {
     private var lastState: TripActivityAttributes.ContentState?
 
     /// Fraction must move by this much before an update is worth spending.
-    private let fractionStep = 0.12
+    ///
+    /// Twelve per cent of the gap between two stops is most of a city block,
+    /// so the bar moved in visible jumps and often not at all between stops —
+    /// the rider read that as "it is not updating". Progress comes from their
+    /// own GPS now and arrives every few metres, so the step can be small
+    /// enough to look continuous while still collapsing the jitter of a phone
+    /// standing still.
+    private let fractionStep = 0.02
 
     var isRunning: Bool { activity != nil }
 
@@ -67,6 +74,7 @@ actor TripActivityController {
         guard let last = lastState else { return true }
         if last.stopsRemaining != s.stopsRemaining { return true }
         if last.nextStopName != s.nextStopName { return true }
+        if last.previousStopName != s.previousStopName { return true }
         if last.isLive != s.isLive { return true }
         if abs(last.fraction - s.fraction) >= fractionStep { return true }
         // The arrival time drifting by a minute is worth showing; a few
