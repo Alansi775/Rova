@@ -67,3 +67,24 @@ export function cumulative(line: LatLon[]): number[] {
   for (let i = 1; i < line.length; i++) out.push(out[i - 1] + metres(line[i - 1], line[i]));
   return out;
 }
+
+/**
+ * Initial great-circle bearing from a to b, in degrees clockwise from north
+ * (0 ≤ result < 360). Used to tell which way along a route a vehicle is
+ * heading when two consecutive fixes are available.
+ */
+export function bearing(a: LatLon, b: LatLon): number {
+  const p1 = (a.lat * Math.PI) / 180;
+  const p2 = (b.lat * Math.PI) / 180;
+  const dl = ((b.lon - a.lon) * Math.PI) / 180;
+  const y = Math.sin(dl) * Math.cos(p2);
+  const x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
+  const deg = (Math.atan2(y, x) * 180) / Math.PI;
+  return (deg + 360) % 360;
+}
+
+/** Smallest absolute angle between two bearings, in degrees (0–180). */
+export function bearingDelta(a: number, b: number): number {
+  const d = Math.abs(a - b) % 360;
+  return d > 180 ? 360 - d : d;
+}
