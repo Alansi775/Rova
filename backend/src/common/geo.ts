@@ -88,3 +88,25 @@ export function bearingDelta(a: number, b: number): number {
   const d = Math.abs(a - b) % 360;
   return d > 180 ? 360 - d : d;
 }
+
+/**
+ * Whether a vehicle seen at `prev` and then at `cur` is moving forward along
+ * `line` (true), backward (false), or we cannot tell (null): the fixes are
+ * too close together, or the movement is roughly across the route.
+ */
+export function movingForward(
+  prev: LatLon,
+  cur: LatLon,
+  line: LatLon[],
+  minMetres = 15,
+  maxDelta = 60,
+): boolean | null {
+  if (metres(prev, cur) < minMetres) return null;
+  const p = snap(cur, line);
+  if (!p) return null;
+  const route = bearing(line[p.segment], line[p.segment + 1]);
+  const d = bearingDelta(bearing(prev, cur), route);
+  if (d <= maxDelta) return true;
+  if (d >= 180 - maxDelta) return false;
+  return null;
+}
